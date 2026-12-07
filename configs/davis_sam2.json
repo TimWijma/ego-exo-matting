@@ -1,0 +1,36 @@
+{
+  "dataset": {
+    "type": "davis",
+    "root": "../datasets/DAVIS",
+    "split": "all",
+    "resolution": "480p",
+    "fps": 24.0
+  },
+  "sequence": "bear",
+  "object_id": 1,
+  "anchors": [0, 24],
+  "model": {
+    "config": "configs/sam2.1/sam2.1_hiera_t.yaml",
+    "checkpoint": "../checkpoints/sam2.1_hiera_tiny.pt",
+    "device": "cuda",
+    "precision": "float32",
+    "postprocessing": false,
+    "offload_video_to_cpu": true,
+    "offload_state_to_cpu": false,
+    "cache_image_features": true
+  },
+  "interpolation": {
+    "logit_threshold": 0.0,
+    "allow_empty_anchors": true,
+    "anchor_void_policy": "background",
+    "reconstruct": true,
+    "acceptance_threshold": null,
+    "boundary_tolerance": 0.008
+  },
+  "evaluate": true,
+  "artifacts": {
+    "logit_storage": "uncompressed"
+  },
+  "seed": 0,
+  "output_dir": "../outputs/davis_bear_run"
+}
