@@ -101,19 +101,28 @@ class _VideoWriter:
         return False
 
 
-def _saved_frames(sequence: AnnotatedSequence, run_dir: Path) -> tuple[dict, list[dict]]:
+def load_saved_mask_frames(
+    run_dir: Path, *, sequence: AnnotatedSequence | None = None
+) -> tuple[dict, list[dict]]:
+    """Resolve mask paths in source order, including each shared anchor once."""
     run = json.loads((run_dir / "run.json").read_text())
     summary = json.loads((run_dir / "summary.json").read_text())
     if run["status"] != "completed":
         raise ValueError("Only completed runs can be rendered.")
-    if run["data"]["sequence"] != sequence.video.name:
-        raise ValueError("The supplied sequence differs from the saved run.")
+    if sequence is None:
+        source_frames = run["frame_manifest"]
+    else:
+        if run["data"]["sequence"] != sequence.video.name:
+            raise ValueError("The supplied sequence differs from the saved run.")
+        source_frames = [
+            {"id": frame.id, "timestamp": frame.timestamp} for frame in sequence.video.frames
+        ]
     anchors = set(run["data"]["anchors"])
     frames = {}
     previous_end = None
     for interval in summary["intervals"]:
         start, end = interval["start"], interval["end"]
-        if not 0 <= start < end < len(sequence.video.frames):
+        if not 0 <= start < end < len(source_frames):
             raise ValueError("Saved interval indices are outside the supplied video.")
         if previous_end is not None and start != previous_end:
             raise ValueError("Video export requires consecutive intervals sharing an anchor.")
@@ -122,9 +131,9 @@ def _saved_frames(sequence: AnnotatedSequence, run_dir: Path) -> tuple[dict, lis
         if len(saved) != end - start + 1:
             raise ValueError("Saved interval frame count does not match its indices.")
         for offset, index in enumerate(range(start, end + 1)):
-            source = sequence.video.frames[index]
-            if saved[offset]["id"] != source.id or not np.isclose(
-                saved[offset]["timestamp"], source.timestamp
+            source = source_frames[index]
+            if saved[offset]["id"] != source["id"] or not np.isclose(
+                saved[offset]["timestamp"], source["timestamp"]
             ):
                 raise ValueError(f"Saved frame identity/time does not match source frame {index}.")
             mask_path = directory / "masks" / f"{offset:06d}.png"
@@ -137,8 +146,8 @@ def _saved_frames(sequence: AnnotatedSequence, run_dir: Path) -> tuple[dict, lis
                 continue  # Render a shared anchor exactly once.
             frames[index] = {
                 "index": index,
-                "id": source.id,
-                "timestamp": source.timestamp,
+                "id": source["id"],
+                "timestamp": source["timestamp"],
                 "mask": mask_path,
                 "anchor": index in anchors,
                 "accepted": interval["accepted"],
@@ -188,7 +197,7 @@ def export_comparison_videos(
         raise ValueError("Playback fps must be finite and positive.")
     if not np.isfinite(overlay_opacity) or not 0 <= overlay_opacity <= 1:
         raise ValueError("Overlay opacity must be in [0, 1].")
-    run, frames = _saved_frames(sequence, run_dir)
+    run, frames = load_saved_mask_frames(run_dir, sequence=sequence)
     if not np.allclose(np.diff([frame["timestamp"] for frame in frames]), 1 / fps):
         raise ValueError(
             "Playback fps must match uniform source timestamps; no resampling is applied."

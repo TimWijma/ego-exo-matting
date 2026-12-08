@@ -356,8 +356,57 @@ Use the manifest through the same experiment config:
 Set `sequence`, `object_id`, and `anchors` for that dataset, and `evaluate: false`
 when intermediate ground truth is unavailable. For a dataset with a different
 annotation format, add an adapter returning the shared representation; the
-propagation and interpolation modules stay unchanged. An Ego-Exo4D RLE decoder
-and cross-view pairing are not implemented yet.
+propagation and interpolation modules stay unchanged.
+
+## Run on one Ego-Exo4D take
+
+The wrapper uses the [official Relations mask decoder](https://github.com/facebookresearch/Ego4d/blob/main/ego4d/research/util/masks.py)
+and the frame-aligned MP4s referenced by `takes.json`. It runs the same
+bidirectional SAM 2 propagation and weighted fusion as the DAVIS experiment,
+independently for each selected camera. Install the optional dependencies into
+the existing project environment and list the annotated tracks:
+
+```bash
+uv pip install --python .venv/bin/python -e '.[egoexo]'
+.venv/bin/python scripts/propagate_egoexo.py --take uniandes_basketball_004_17 --list-tracks
+```
+
+Run one interval on the annotated ego and exo cameras:
+
+```bash
+.venv/bin/python scripts/propagate_egoexo.py \
+  --take uniandes_basketball_004_17 --object basketball \
+  --camera aria01_214-1 cam04 --frames 30 60 \
+  --output-dir outputs/egoexo_basketball
+```
+
+The default dataset root is `datasets/egoexo` and the default annotations are
+`annotations/relations_train.json` under that root. Override them with `--root`
+and `--annotations`. `--frames` uses original frame numbers, with both endpoints
+included. Omitting it uses each camera's annotated span. Anchors come from
+`annotated_frames`. An annotated frame with no visible mask becomes an empty
+anchor. Generation runs with dense evaluation disabled.
+
+Each camera gets a `source.json` and the usual propagation artifacts under
+`run/`. Extracted RGB frames use fast lossless PNG compression and are temporary.
+The script reports frame preparation progress and elapsed time before SAM 2
+starts. Logit archives are off by default to save disk space. Add
+`--logit-storage compressed` to keep the forward, backward, and fused logits.
+
+Add `--overwrite` to replace an existing `--output-dir` and all of its contents,
+including any rendered videos in that directory.
+
+Render the saved masks over the original camera videos with FFmpeg installed:
+
+```bash
+.venv/bin/python scripts/render_egoexo_masks.py \
+  outputs/egoexo_basketball/aria01_214-1 outputs/egoexo_basketball/cam04
+```
+
+The script writes `mask_overlay.mp4` in each camera folder and uses the source
+frame numbers and frame rate for the covered span. Use `--masks-only` to write
+`masks.mp4` with white foreground on black. Both modes use the saved binary
+PNGs directly.
 
 ## Saved results
 
