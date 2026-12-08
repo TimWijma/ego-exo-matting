@@ -1,0 +1,138 @@
+"""Explicit settings for paired mask-source experiments; paths are config-relative."""
+
+import json
+import re
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+
+from ego_exo_matting.artifacts import ArtifactConfig
+from ego_exo_matting.datasets.alpha import AlphaDataset, AlphaManifestDataset, VideoMatteDataset
+from ego_exo_matting.interpolation import InterpolationConfig
+from ego_exo_matting.models.sam2 import SAM2Config
+
+from .metrics import MattingMetricConfig
+from .video import VideoExportConfig
+
+
+@dataclass(frozen=True)
+class MattingExperimentConfig:
+    source: Path
+    raw: dict
+    dataset: AlphaDataset
+    sequences: tuple[str, ...]
+    binary_threshold: float
+    anchor_fps: float
+    propagation_config: Path
+    models: tuple[dict, ...]
+    metrics: MattingMetricConfig
+    seed: int
+    output_dir: Path
+    video: VideoExportConfig = VideoExportConfig()
+
+
+def load_propagation_settings(path: Path) -> dict:
+    raw = json.loads(path.read_text())
+    if set(raw) != {"model", "interpolation", "artifacts"}:
+        raise ValueError("Propagation template requires only model/interpolation/artifacts.")
+    model = dict(raw["model"])
+    model["checkpoint"] = (path.parent / model["checkpoint"]).resolve()
+    interpolation = InterpolationConfig(**raw["interpolation"])
+    if interpolation.acceptance_threshold is not None:
+        raise ValueError("This paired protocol requires acceptance_threshold=null (no filtering).")
+    return {
+        "model": asdict(SAM2Config(**model)),
+        "interpolation": asdict(interpolation),
+        "artifacts": asdict(ArtifactConfig(**raw["artifacts"])),
+    }
+
+
+def load_config(path: Path) -> MattingExperimentConfig:
+    path = path.resolve()
+    raw = json.loads(path.read_text())
+    required = {
+        "dataset",
+        "sequence",
+        "binary_threshold",
+        "anchor_fps",
+        "protocol",
+        "propagation_config",
+        "models",
+        "metrics",
+        "seed",
+        "output_dir",
+    }
+    if not required <= raw.keys() or raw.keys() - required - {"video"}:
+        raise ValueError(f"Matting config requires {sorted(required)}; 'video' is optional.")
+    if raw["protocol"] != "paired_intermediate_per_frame_unfiltered":
+        raise ValueError(
+            "Only the paired per-frame, intermediate-only, unfiltered protocol is supported."
+        )
+    data = raw["dataset"]
+    if data["type"] == "videomatte":
+        if set(data) != {"type", "root", "partitions", "fps"}:
+            raise ValueError("VideoMatte requires type/root/partitions/fps.")
+        dataset = VideoMatteDataset(
+            (path.parent / data["root"]).resolve(), partitions=data["partitions"], fps=data["fps"]
+        )
+    elif data["type"] == "alpha_manifest":
+        if set(data) != {"type", "path"}:
+            raise ValueError("Alpha manifest requires type/path.")
+        dataset = AlphaManifestDataset((path.parent / data["path"]).resolve())
+    else:
+        raise ValueError(f"Unknown alpha dataset: {data['type']}")
+    selection = raw["sequence"]
+    names = (
+        dataset.sequence_names
+        if selection == "all"
+        else (selection,)
+        if isinstance(selection, str)
+        else tuple(selection)
+    )
+    if (
+        not names
+        or len(set(names)) != len(names)
+        or any(name not in dataset.sequence_names for name in names)
+    ):
+        raise ValueError("Select unique existing sequence names, an array, or 'all'.")
+    threshold, anchor_fps = raw["binary_threshold"], raw["anchor_fps"]
+    if not np.isfinite(threshold) or not 0 <= threshold < 1:
+        raise ValueError("binary_threshold must be in [0,1).")
+    if not np.isfinite(anchor_fps) or anchor_fps <= 0:
+        raise ValueError("anchor_fps must be finite and positive.")
+    if type(raw["seed"]) is not int or raw["seed"] < 0:
+        raise ValueError("seed must be a nonnegative integer.")
+    propagation_path = (path.parent / raw["propagation_config"]).resolve()
+    load_propagation_settings(propagation_path)
+    models = []
+    for model in raw["models"]:
+        if set(model) != {"id", "backend", "python", "options"}:
+            raise ValueError("Each matting model requires id/backend/python/options.")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", model["id"]):
+            raise ValueError("Model IDs must be safe directory names.")
+        if model["backend"] != "sam2matting" and ":" not in model["backend"]:
+            raise ValueError("Backend must be 'sam2matting' or a module:factory import path.")
+        options = dict(model["options"])
+        if model["backend"] == "sam2matting":
+            for key in ("repository", "checkpoint"):
+                options[key] = str((path.parent / options[key]).resolve())
+        models.append(
+            {**model, "python": str((path.parent / model["python"]).absolute()), "options": options}
+        )
+    if not models or len({model["id"] for model in models}) != len(models):
+        raise ValueError("Specify at least one uniquely named matting model.")
+    return MattingExperimentConfig(
+        path,
+        raw,
+        dataset,
+        tuple(names),
+        threshold,
+        anchor_fps,
+        propagation_path,
+        tuple(models),
+        MattingMetricConfig(**raw["metrics"]),
+        raw["seed"],
+        (path.parent / raw["output_dir"]).resolve(),
+        VideoExportConfig(**raw.get("video", {})),
+    )

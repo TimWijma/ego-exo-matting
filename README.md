@@ -1,7 +1,16 @@
 # ego-exo-matting
 
-Sparse-to-dense object mask propagation for ego-exo alpha matting research.
-This stage generates **segmentation pseudo-labels**, not alpha mattes.
+Sparse-to-dense object mask propagation and mask-guided alpha matting experiments
+for ego-exo matting research. The propagation stage generates segmentation
+pseudo-labels; the matting stage predicts and evaluates soft alpha mattes.
+
+For the VideoMatte sparse/dense-mask comparison with SAM2Matting, see
+[the matting experiment guide](docs/matting.md). Start with:
+
+```bash
+.venv/bin/python scripts/setup_sam2matting.py
+.venv/bin/python matting_experiment.py --config configs/videomatte_matting.json
+```
 
 The implementation adapts the dense annotation procedure in
 [EPIC-KITCHENS VISOR, §3.4 and Appendix G](https://arxiv.org/html/2209.13064)

@@ -1,0 +1,41 @@
+{
+  "dataset": {
+    "type": "videomatte",
+    "root": "../datasets/videomatte_512x288",
+    "partitions": ["videomatte_static", "videomatte_motion"],
+    "fps": 30.0
+  },
+  "sequence": "all",
+  "binary_threshold": 0.5,
+  "anchor_fps": 1.0,
+  "protocol": "paired_intermediate_per_frame_unfiltered",
+  "propagation_config": "videomatte_propagation.json",
+  "models": [
+    {
+      "id": "sam2matting_tiny",
+      "backend": "sam2matting",
+      "python": "../.venv/bin/python",
+      "options": {
+        "repository": "../third_party/SAM2Matting",
+        "revision": "73dd721d77b56749248aefe5e8824d7f61b9d13c",
+        "checkpoint": "../checkpoints/SAM2Matting-SAM2.1Tiny.pt",
+        "config": "configs/sam2matting-sam2.1tiny.yaml",
+        "device": "cuda",
+        "precision": "bfloat16"
+      }
+    }
+  ],
+  "metrics": {
+    "sad_scale": 0.001,
+    "mse_scale": 1.0,
+    "grad_scale": 0.001,
+    "conn_scale": 0.001,
+    "gradient_sigma": 1.4,
+    "gradient_epsilon": 0.01,
+    "connectivity_step": 0.1,
+    "connectivity_phi_threshold": 0.15
+  },
+  "seed": 0,
+  "video": {"enabled": false, "encoder_preset": "veryfast"},
+  "output_dir": "../outputs/videomatte_matting"
+}
