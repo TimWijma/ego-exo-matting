@@ -2,6 +2,7 @@
 
 import csv
 import random
+import shutil
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import perf_counter
@@ -10,7 +11,7 @@ import numpy as np
 
 from .artifacts import environment_info, save_interval, sha256, write_json
 from .config import ExperimentConfig
-from .datasets import AnnotatedSequence
+from .datasets import AnnotatedSequence, DAVISDataset, ManifestDataset
 from .interpolation import InterpolationResult, interpolate_interval
 from .metrics import MaskScore, mean_score, score_mask
 from .models.base import PropagationModel
@@ -181,24 +182,55 @@ def _seed_random_generators(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def run_experiment(config: ExperimentConfig) -> Path:
+def _create_output_directory(config: ExperimentConfig, *, overwrite: bool) -> None:
+    output = config.output_dir
+    exists = output.exists()
+    if overwrite:
+        configured = config.source.parent / config.raw["output_dir"]
+        if output.is_symlink() or (configured.is_symlink() and configured.resolve() == output):
+            raise ValueError(f"Cannot overwrite a symbolic link: {configured}")
+    if exists and not output.is_dir():
+        raise FileExistsError(f"Output path exists and is not a directory: {output}")
+    if exists and not overwrite:
+        raise FileExistsError(
+            f"Output already exists: {output}. Choose a fresh directory or use --overwrite."
+        )
+    if not config.model.checkpoint.is_file():
+        raise FileNotFoundError(config.model.checkpoint)
+
+    if exists:
+        target = output.resolve()
+        protected = [config.source, config.model.checkpoint, Path(__file__), Path.cwd()]
+        if isinstance(config.dataset, DAVISDataset):
+            root = config.dataset.root
+            protected.append(root)
+            for name in ("JPEGImages", "Annotations", "ImageSets"):
+                data_dir = (root / name).resolve()
+                if target.is_relative_to(data_dir):
+                    raise ValueError(f"Cannot overwrite a DAVIS data directory: {target}")
+                protected.append(data_dir)
+        elif isinstance(config.dataset, ManifestDataset):
+            protected.extend(config.dataset.input_paths())
+        for path in protected:
+            if path.is_relative_to(target) or path.resolve().is_relative_to(target):
+                raise ValueError(f"Cannot overwrite {target} because it contains {path}")
+        shutil.rmtree(output)
+    output.mkdir(parents=True)
+
+
+def run_experiment(config: ExperimentConfig, *, overwrite: bool = False) -> Path:
     """Preserve the single-run layout, or resolve either list/'all' selector to a batch."""
     if config.is_batch:
-        return _run_batch(config)
-    return _run_sequence(config)
+        return _run_batch(config, overwrite=overwrite)
+    return _run_sequence(config, overwrite=overwrite)
 
 
-def _run_batch(config: ExperimentConfig) -> Path:
+def _run_batch(config: ExperimentConfig, *, overwrite: bool) -> Path:
     run_started = perf_counter()
     print("Validating selected videos, objects, and anchors before loading SAM 2...", flush=True)
     jobs = _prepare_jobs(config)
     info = _batch_info(config, jobs)
-    if config.output_dir.exists():
-        raise FileExistsError(
-            f"Output already exists; choose a fresh output_dir: {config.output_dir}"
-        )
-    if not config.model.checkpoint.is_file():
-        raise FileNotFoundError(config.model.checkpoint)
+    _create_output_directory(config, overwrite=overwrite)
     metadata = {
         "status": "running",
         "config_path": str(config.source),
@@ -214,7 +246,6 @@ def _run_batch(config: ExperimentConfig) -> Path:
             for job in jobs
         ],
     }
-    config.output_dir.mkdir(parents=True)
     manifest_path = config.output_dir / "batch.json"
     write_json(manifest_path, metadata)
     current = None
@@ -262,6 +293,7 @@ def _run_sequence(
     *,
     model: PropagationModel | None = None,
     prepared: _PreparedRun | None = None,
+    overwrite: bool = False,
 ) -> Path:
     run_started = perf_counter()
     from .models.sam2 import SAM2Propagator
@@ -272,15 +304,8 @@ def _run_sequence(
     job = prepared if prepared is not None else _prepare_run(config)
     sequence, anchors, info = job.sequence, job.anchors, job.info
     timings["prepare_seconds"] = perf_counter() - stage_started
-    if config.output_dir.exists():
-        raise FileExistsError(
-            f"Output already exists; choose a fresh output_dir: {config.output_dir}"
-        )
-    if not config.model.checkpoint.is_file():
-        raise FileNotFoundError(config.model.checkpoint)
-
     stage_started = perf_counter()
-    config.output_dir.mkdir(parents=True)
+    _create_output_directory(config, overwrite=overwrite)
     metadata = {
         "status": "running",
         "method": "VISOR-inspired bidirectional SAM 2 with timestamp-weighted logit fusion",

@@ -337,3 +337,55 @@ def test_single_sequence_and_integer_keep_the_original_layout(batch_config_path,
     other = replace(config, object_id=(7,), output_dir=output.with_name("other"))
     output = run_experiment(other)
     assert (output / "first/object_7/summary.json").is_file()
+
+
+@pytest.mark.parametrize("object_id, metadata", [(2, "run.json"), ("all", "batch.json")])
+def test_cli_overwrite_replaces_the_whole_output(
+    batch_config_path, backend, monkeypatch, object_id, metadata
+):
+    config = update_config(batch_config_path, sequence="first", object_id=object_id)
+    argv = ["ego-exo-interpolate", "--config", str(batch_config_path)]
+    monkeypatch.setattr("sys.argv", argv)
+    main()
+    stale = config.output_dir / "mask_overlay.mp4"
+    stale.write_bytes(b"old preview")
+    with pytest.raises(FileExistsError, match="--overwrite"):
+        main()
+
+    monkeypatch.setattr("sys.argv", [*argv, "--overwrite", "--dry-run"])
+    main()
+    assert stale.read_bytes() == b"old preview"
+
+    monkeypatch.setattr("sys.argv", [*argv, "--overwrite"])
+    main()
+    assert not stale.exists()
+    assert json.loads((config.output_dir / metadata).read_text())["status"] == "completed"
+
+
+@pytest.mark.parametrize("via_symlink", [False, True])
+def test_overwrite_protects_manifest_inputs_and_symlink_targets(
+    batch_config_path, backend, via_symlink
+):
+    config = update_config(batch_config_path, sequence="first", object_id=2)
+    config.output_dir.mkdir()
+    target = config.output_dir / "second_0.png"
+    image = batch_config_path.parent / target.name
+    if via_symlink:
+        target.symlink_to(image)
+    else:
+        image.rename(target)
+    manifest_path = batch_config_path.parent / "data.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["sequences"]["second"]["frames"][0]["image"] = f"results/{target.name}"
+    manifest_path.write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError, match="because it contains"):
+        run_experiment(load_config(batch_config_path), overwrite=True)
+    assert target.is_file()
+
+    link = batch_config_path.parent / "link"
+    link.symlink_to(config.output_dir, target_is_directory=True)
+    config = update_config(batch_config_path, output_dir=link.name)
+    with pytest.raises(ValueError, match="symbolic link"):
+        run_experiment(config, overwrite=True)
+    assert target.is_file()

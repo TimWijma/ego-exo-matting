@@ -1,6 +1,7 @@
 """Generic JSON adapter for extracted images with sparse or dense indexed masks."""
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
 
 from .base import AnnotatedSequence, Frame, Video
@@ -16,6 +17,14 @@ class ManifestDataset:
     @property
     def sequence_names(self) -> tuple[str, ...]:
         return tuple(self._data["sequences"])
+
+    def input_paths(self) -> Iterator[Path]:
+        yield self.path
+        for sequence in self._data["sequences"].values():
+            for frame in sequence["frames"]:
+                yield self.path.parent / frame["image"]
+                if frame.get("annotation") is not None:
+                    yield self.path.parent / frame["annotation"]
 
     def load_sequence(self, name: str) -> AnnotatedSequence:
         data = self._data["sequences"][name]

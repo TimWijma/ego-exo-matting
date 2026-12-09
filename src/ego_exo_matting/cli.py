@@ -14,13 +14,18 @@ def main() -> None:
         action="store_true",
         help="Validate the dataset/anchors without importing SAM 2.",
     )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace the configured output directory and all its contents before running.",
+    )
     arguments = parser.parse_args()
     config = load_config(arguments.config)
     if arguments.dry_run:
         info = prepare_batch(config) if config.is_batch else prepare(config)[2]
         print(json.dumps(info, indent=2))
     else:
-        output = run_experiment(config)
+        output = run_experiment(config, overwrite=arguments.overwrite)
         print(f"Results written to {output}")
 
 

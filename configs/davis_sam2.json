@@ -6,9 +6,9 @@
     "resolution": "480p",
     "fps": 24.0
   },
-  "sequence": "bear",
-  "object_id": 1,
-  "anchors": [0, 24],
+  "sequence": "india",
+  "object_id": 2,
+  "anchors": [0, 72],
   "model": {
     "config": "configs/sam2.1/sam2.1_hiera_t.yaml",
     "checkpoint": "../checkpoints/sam2.1_hiera_tiny.pt",
@@ -32,5 +32,5 @@
     "logit_storage": "uncompressed"
   },
   "seed": 0,
-  "output_dir": "../outputs/davis_bear_run"
+  "output_dir": "../outputs/davis_india"
 }

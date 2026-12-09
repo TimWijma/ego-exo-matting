@@ -81,7 +81,9 @@ This pipeline performs inference and evaluation without training the model.
 Paths in experiment configs are relative to the config
 file, so the command can also be run from another working directory.
 
-Set `output_dir` to a new directory for each run. Existing outputs are not overwritten.
+Use a fresh `output_dir` for each run, or pass `--overwrite` to replace the entire
+configured output directory, including old results and previews. This also applies
+to batch output directories. `--dry-run` only validates the run.
 
 ## Multiple videos and objects
 
@@ -196,9 +198,25 @@ reported as uncovered. There is no implicit final anchor or extrapolation.
 `videos.json` records exactly which source frames were rendered. Playback FPS
 must match uniform source timestamps; this exporter does not silently resample.
 
-To visualize a completed run without repeating inference, call
-`export_comparison_videos` in `ego_exo_matting.video`, passing its
-`AnnotatedSequence`, `run_dir`, a fresh `output_dir`, and `fps`.
+## Render saved propagation masks
+
+```bash
+.venv/bin/python scripts/render_masks.py outputs/davis_india
+.venv/bin/python scripts/render_masks.py outputs/davis_india --masks-only
+```
+
+Pass the completed folder containing `run.json`, `summary.json`, and the saved
+intervals. For batch results, pass one or more individual object folders. The
+script reads the RGB images listed in `run.json` and writes `mask_overlay.mp4`
+beside the run metadata.
+Use `--masks-only` to write `masks.mp4` with white foreground on black using the
+saved PNGs alone. Both modes use the saved timestamps and require uniform frame
+spacing and FFmpeg with `libx264`. The previews include saved masks from rejected
+intervals for inspection. Use `--overwrite` to replace the selected preview MP4.
+
+For a ground-truth comparison of a completed run, call `export_comparison_videos`
+in `ego_exo_matting.video`, passing its `AnnotatedSequence`, `run_dir`, a fresh
+`output_dir`, and `fps`.
 
 ## Experimental settings
 
