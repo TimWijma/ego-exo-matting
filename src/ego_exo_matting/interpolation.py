@@ -1,4 +1,4 @@
-"""Visibility-aware propagation, timestamp-weighted fusion and midpoint reconstruction."""
+"""Bidirectional propagation, timestamp-weighted fusion and midpoint reconstruction."""
 
 from dataclasses import dataclass
 
@@ -18,8 +18,11 @@ class InterpolationConfig:
     boundary_tolerance: float
     allow_empty_anchors: bool = False
     anchor_void_policy: str = "error"
+    visibility_aware: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.visibility_aware) is not bool:
+            raise ValueError("visibility_aware must be a boolean.")
         if type(self.reconstruct) is not bool:
             raise ValueError("reconstruct must be a boolean.")
         if type(self.allow_empty_anchors) is not bool:
@@ -72,7 +75,7 @@ class InterpolationResult:
 
 
 def _stack_logits(
-    predictions: dict[int, NDArray[np.float32]], indices: range, shape: tuple[int, int]
+    predictions: dict[int, NDArray[np.float32]], indices: range | list[int], shape: tuple[int, int]
 ) -> NDArray[np.float32]:
     if set(predictions) != set(indices):
         raise RuntimeError(
@@ -84,6 +87,44 @@ def _stack_logits(
     return logits
 
 
+def fuse_logits(video, forward, backward, indices):
+    """Timestamp weighting on the original timeline, including for sparse outputs."""
+    if forward is None or backward is None:
+        return forward if forward is not None else backward
+    first, last = video.frames[0].timestamp, video.frames[-1].timestamp
+    timestamps = np.asarray([video.frames[i].timestamp for i in indices], dtype=np.float64)
+    weight = ((timestamps - first) / (last - first)).astype(np.float32)[:, None, None]
+    return (1 - weight) * forward + weight * backward
+
+
+def selected_logits(session, start, end, mask, indices):
+    """Retain only requested outputs. Tracking still visits every intervening frame."""
+    kwargs = dict(start=start, end=end, mask=mask.copy())
+    if hasattr(session, "propagate_selected"):
+        predictions = session.propagate_selected(**kwargs, retain=set(indices))
+    else:
+        predictions = session.propagate(**kwargs)
+        if set(predictions) != set(range(min(start, end), max(start, end) + 1)):
+            raise RuntimeError("Incomplete propagation pass.")
+        predictions = {i: predictions[i] for i in indices}
+    return _stack_logits(predictions, indices, mask.shape)
+
+
+def reconstruct_endpoints(session, count, midpoint, mask, left, right, config):
+    def predict(end):
+        logits = selected_logits(session, midpoint, end, mask, [end])
+        return logits[0] > config.logit_threshold
+
+    a, b = predict(0), predict(count - 1)
+    return Reconstruction(
+        midpoint,
+        a,
+        b,
+        score_mask(a, left, boundary_tolerance=config.boundary_tolerance),
+        score_mask(b, right, boundary_tolerance=config.boundary_tolerance),
+    )
+
+
 def interpolate_interval(
     video: Video,
     left: ObjectMask,
@@ -93,7 +134,7 @@ def interpolate_interval(
 ) -> InterpolationResult:
     """Only RGB and the two anchor masks enter inference; withheld labels are unavailable.
 
-    Only visible anchors seed tracking. Two visible anchors use timestamp weighting.
+    Both anchors seed tracking by default. Visibility-aware mode omits empty seeds.
     The midpoint is the lower central frame by index.
     Endpoint foreground is preserved, with void pixels set to background only
     under the configured prompting policy. Void remains excluded from scoring.
@@ -116,26 +157,8 @@ def interpolate_interval(
         seeds.append(foreground)
     left_seed, right_seed = seeds
 
-    # Original always-bidirectional block for reproducing earlier visualizations.
-    # To restore it, replace the visibility-aware block through fusion below.
-    # with model.open(video) as session:
-    #     forward = _stack_logits(
-    #         session.propagate(start=0, end=count - 1, mask=left_seed.copy()),
-    #         range(count),
-    #         shape,
-    #     )
-    #     backward = _stack_logits(
-    #         session.propagate(start=count - 1, end=0, mask=right_seed.copy()),
-    #         range(count),
-    #         shape,
-    #     )
-    #     timestamps = np.asarray([frame.timestamp for frame in video.frames], dtype=np.float64)
-    #     backward_weight = (
-    #         (timestamps - timestamps[0]) / (timestamps[-1] - timestamps[0])
-    #     ).astype(np.float32)[:, None, None]
-    #     fused = ((1 - backward_weight) * forward + backward_weight * backward).astype(np.float32)
-
-    left_visible, right_visible = left_seed.any(), right_seed.any()
+    left_visible = not config.visibility_aware or left_seed.any()
+    right_visible = not config.visibility_aware or right_seed.any()
     if not left_visible and not right_visible:
         masks = np.zeros((count, *shape), dtype=bool)
         accepted = None if config.acceptance_threshold is None else False
@@ -155,14 +178,7 @@ def interpolate_interval(
                 range(count),
                 shape,
             )
-        if forward is not None and backward is not None:
-            timestamps = np.asarray([frame.timestamp for frame in video.frames], dtype=np.float64)
-            backward_weight = (
-                (timestamps - timestamps[0]) / (timestamps[-1] - timestamps[0])
-            ).astype(np.float32)[:, None, None]
-            fused = (1 - backward_weight) * forward + backward_weight * backward
-        else:
-            fused = forward if forward is not None else backward
+        fused = fuse_logits(video, forward, backward, range(count))
 
         masks = fused > config.logit_threshold
         masks[0] = left_seed
@@ -172,31 +188,8 @@ def interpolate_interval(
         accepted = None
         if config.reconstruct:
             midpoint = (count - 1) // 2
-            middle_mask = masks[midpoint].copy()
-            reconstructed_left = (
-                _stack_logits(
-                    session.propagate(start=midpoint, end=0, mask=middle_mask.copy()),
-                    range(midpoint + 1),
-                    shape,
-                )[0]
-                > config.logit_threshold
-            )
-            reconstructed_right = (
-                _stack_logits(
-                    session.propagate(start=midpoint, end=count - 1, mask=middle_mask.copy()),
-                    range(midpoint, count),
-                    shape,
-                )[-1]
-                > config.logit_threshold
-            )
-            reconstruction = Reconstruction(
-                midpoint,
-                reconstructed_left,
-                reconstructed_right,
-                score_mask(reconstructed_left, left, boundary_tolerance=config.boundary_tolerance),
-                score_mask(
-                    reconstructed_right, right, boundary_tolerance=config.boundary_tolerance
-                ),
+            reconstruction = reconstruct_endpoints(
+                session, count, midpoint, masks[midpoint], left, right, config
             )
             if config.acceptance_threshold is not None:
                 accepted = reconstruction.score.jf > config.acceptance_threshold

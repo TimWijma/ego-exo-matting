@@ -90,6 +90,7 @@ See `configs/experiments/davis.yaml`, `configs/models/` and
 | `model.cache_image_features` | Reuse RGB encoder outputs across the four passes of a clip. This increases GPU memory usage. Prompt, mask-memory and tracking state reset on every pass. |
 | `interpolation.logit_threshold` | Apply a strict foreground cutoff after logit fusion. The example uses logits greater than zero. |
 | `interpolation.allow_empty_anchors` | When true, use all-zero masks as prompts for labeled absence. When false, reject empty anchors. |
+| `interpolation.visibility_aware` | Defaults to false for original timestamp-weighted logit fusion. Enable to omit directions with empty seeds and skip intervals with two absent anchors. |
 | `interpolation.anchor_void_policy` | `background` treats void pixels as background in the prompt. Scoring still excludes void. `error` rejects anchors containing void pixels. |
 | `interpolation.reconstruct` | Enable midpoint-to-endpoint reconstruction passes. |
 | `interpolation.acceptance_threshold` | `null` disables filtering. A cutoff in [0, 1] retains an interval when its reconstruction J&F strictly exceeds the cutoff. |

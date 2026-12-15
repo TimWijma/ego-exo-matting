@@ -1,0 +1,18 @@
+name: egoexo_heldout
+run_id: relations_train_100
+type: egoexo_heldout
+settings:
+  dataset: {include: ../datasets/egoexo.yaml}
+  selection:
+    strategy: stratified
+    count: 100
+    seed: 0
+  metadata_workers: 4
+  model:
+    include: ../models/sam2_tiny.yaml
+    # Long windows can span 601 RGB frames at 0.1 annotation fps.
+    cache_image_features: false
+    offload_state_to_cpu: true
+  interpolation: {include: ../methods/bidirectional.yaml}
+  artifacts: {logit_storage: none}
+  seed: 0

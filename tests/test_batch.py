@@ -262,7 +262,12 @@ def test_only_executed_passes_contribute_to_scores(
             batch_config_path.parent / f"second_mask_{index}.png"
         )
     config = load_config(batch_config_path)
-    config = replace(config, interpolation=replace(config.interpolation, allow_empty_anchors=True))
+    config = replace(
+        config,
+        interpolation=replace(
+            config.interpolation, allow_empty_anchors=True, visibility_aware=True
+        ),
+    )
     info = prepare_batch(config)
     assert info["run_count"] == 3
     assert info["runs"][-1]["empty_anchor_indices"] == [

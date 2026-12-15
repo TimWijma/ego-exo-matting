@@ -10,7 +10,7 @@ from PIL import Image
 from ..artifacts import write_json
 
 
-def camera_video(root: Path, take: dict, camera: str, *, require_file=True) -> Path:
+def relative_video(take: dict, camera: str) -> Path:
     camera_id, _, stream_id = camera.partition("_")
     # The official Relations notebook maps the Aria 214-1 stream to the metadata's rgb key.
     stream_key = "rgb" if stream_id == "214-1" else stream_id or "0"
@@ -18,10 +18,28 @@ def camera_video(root: Path, take: dict, camera: str, *, require_file=True) -> P
         video = take["frame_aligned_videos"][camera_id][stream_key]
     except KeyError as error:
         raise ValueError(f"No frame-aligned stream for annotation camera {camera!r}.") from error
-    path = (root / take["root_dir"] / video["relative_path"]).resolve()
+    return Path(take["root_dir"]) / video["relative_path"]
+
+
+def camera_video(root: Path, take: dict, camera: str, *, require_file=True) -> Path:
+    path = (root / relative_video(take, camera)).resolve()
     if require_file and not path.is_file():
         raise FileNotFoundError(f"Frame-aligned video for {camera!r} is missing: {path}")
     return path
+
+
+def write_rgb(directory, index, frame):
+    # These PNGs are scratch files. Fast compression preserves the decoded pixel values.
+    png_options = [
+        cv2.IMWRITE_PNG_COMPRESSION,
+        1,
+        cv2.IMWRITE_PNG_STRATEGY,
+        cv2.IMWRITE_PNG_STRATEGY_RLE,
+    ]
+    image_path = directory / f"{index:08d}.png"
+    if not cv2.imwrite(str(image_path), frame.to_ndarray(format="bgr24"), png_options):
+        raise OSError(f"Failed to write temporary frame {image_path}.")
+    return image_path
 
 
 def extract_manifest(
@@ -37,13 +55,6 @@ def extract_manifest(
     first, last = anchors[0], anchors[-1]
     anchor_set = set(anchors)
     frames = []
-    # These PNGs are scratch files. Fast compression preserves the decoded pixel values.
-    png_options = [
-        cv2.IMWRITE_PNG_COMPRESSION,
-        1,
-        cv2.IMWRITE_PNG_STRATEGY,
-        cv2.IMWRITE_PNG_STRATEGY_RLE,
-    ]
     last_update = perf_counter()
     with av.open(str(video)) as container:
         for index, frame in enumerate(container.decode(video=0)):
@@ -54,9 +65,7 @@ def extract_manifest(
             timestamp = frame.time
             if timestamp is None:
                 raise ValueError(f"Missing presentation timestamp for frame {index} in {video}.")
-            image_path = rgb_dir / f"{index:08d}.png"
-            if not cv2.imwrite(str(image_path), frame.to_ndarray(format="bgr24"), png_options):
-                raise OSError(f"Failed to write temporary frame {image_path}.")
+            image_path = write_rgb(rgb_dir, index, frame)
             item = {"id": str(index), "image": str(image_path), "timestamp": timestamp}
             if index in anchor_set:
                 size = (frame.width, frame.height)

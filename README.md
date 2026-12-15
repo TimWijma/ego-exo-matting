@@ -8,6 +8,7 @@ their inputs and intermediate results, and renders saved predictions.
 | --- | --- | --- |
 | Ego-Exo4D basketball, both views | [egoexo_matting.yaml](configs/experiments/egoexo_matting.yaml) | SAM 2.1 Tiny → SAM2Matting Tiny |
 | Ego-Exo4D mask propagation | [egoexo.yaml](configs/experiments/egoexo.yaml) | SAM 2.1 Large |
+| [Held-out Ego-Exo4D evaluation](docs/heldout.md) | [egoexo_heldout.yaml](configs/experiments/egoexo_heldout.yaml) | SAM 2.1 Large |
 | Single DAVIS clip | [davis.yaml](configs/experiments/davis.yaml) | SAM 2.1 Tiny |
 | DAVIS validation split | [davis_all.yaml](configs/experiments/davis_all.yaml) | SAM 2.1 Large |
 | VideoMatte guidance comparison | [videomatte.yaml](configs/experiments/videomatte.yaml) | SAM 2.1 Tiny → SAM2Matting Tiny |

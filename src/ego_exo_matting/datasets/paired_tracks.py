@@ -7,13 +7,18 @@ from urllib.parse import quote
 from .egoexo import camera_video
 
 
-def _tracks(path, requested):
+def _relations(path, requested):
     import ijson
 
     with path.open("rb") as stream:
         for uid, item in ijson.kvitems(stream, "annotations"):
             if requested is None or uid in requested:
-                yield uid, item["take_name"], item.get("object_masks") or {}
+                yield uid, item
+
+
+def _tracks(path, requested):
+    for uid, item in _relations(path, requested):
+        yield uid, item["take_name"], item.get("object_masks") or {}
 
 
 def _pairs(take, tracks, frames, camera_filter):

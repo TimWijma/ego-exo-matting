@@ -99,7 +99,11 @@ def test_only_visible_anchor_seeds_tracking_and_both_endpoints_are_reconstructed
         ]
     )
     result = interpolate_interval(
-        video, left, right, model, replace(interpolation_config, allow_empty_anchors=True)
+        video,
+        left,
+        right,
+        model,
+        replace(interpolation_config, allow_empty_anchors=True, visibility_aware=True),
     )
     assert result.strategy == direction
     assert [(a, b) for a, b, _ in model.calls] == [(0, 4) if forward else (4, 0), (2, 0), (2, 4)]
@@ -118,7 +122,11 @@ def test_two_empty_anchors_skip_model_and_reconstruction(video, interpolation_co
     empty = ObjectMask(np.zeros(video.shape, bool), np.zeros(video.shape, bool))
     model = ScriptedModel([])
     result = interpolate_interval(
-        video, empty, empty, model, replace(interpolation_config, allow_empty_anchors=True)
+        video,
+        empty,
+        empty,
+        model,
+        replace(interpolation_config, allow_empty_anchors=True, visibility_aware=True),
     )
     assert not hasattr(model, "video")
     assert result.strategy == "skipped"

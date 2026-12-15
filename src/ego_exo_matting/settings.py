@@ -68,7 +68,7 @@ def resolve(path: Path, env: str, run_id: str | None = None):
     spec = substitute(_load(path))
     if set(spec) != {"name", "type", "run_id", "settings"}:
         raise ValueError("An experiment requires name, type, run_id and settings.")
-    if spec["type"] not in ("propagation", "egoexo", "matting"):
+    if spec["type"] not in ("propagation", "egoexo", "matting", "egoexo_heldout"):
         raise ValueError(f"Unknown experiment type: {spec['type']}")
     if run_id is not None:
         spec["run_id"] = run_id
@@ -84,6 +84,9 @@ def resolve(path: Path, env: str, run_id: str | None = None):
     for key in ("root", "path", "annotations"):
         if key in settings["dataset"]:
             settings["dataset"][key] = str((path.parent / settings["dataset"][key]).resolve())
+    if spec["type"] == "egoexo_heldout" and "manifest" in settings["selection"]:
+        selection = settings["selection"]
+        selection["manifest"] = str((path.parent / selection["manifest"]).resolve())
     propagation = settings.get("propagation_config", settings)
     checkpoint = propagation["model"]["checkpoint"]
     propagation["model"]["checkpoint"] = str((path.parent / checkpoint).resolve())

@@ -67,7 +67,7 @@ def _prepare_run(
         missing = [
             index
             for start, end in zip(anchors, anchors[1:])
-            if start not in empty or end not in empty
+            if not config.interpolation.visibility_aware or start not in empty or end not in empty
             for index in range(start + 1, end)
             if index not in sequence.annotation_paths
         ]

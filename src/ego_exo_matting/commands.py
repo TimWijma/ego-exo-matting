@@ -41,7 +41,11 @@ def main(argv=None):
                 action="store_true",
                 help="Delete the selected run's contents and start from scratch",
             )
-            cmd.add_argument("--dry-run", action="store_true", help="Same as validate")
+            cmd.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="Save held-out statistics or validate other experiments",
+            )
     commands.add_parser("status", help="Show run progress").add_argument("run", type=Path)
     cmd = commands.add_parser("evaluate", help="Score saved predictions")
     cmd.add_argument("run", type=Path)
@@ -85,8 +89,16 @@ def main(argv=None):
                 spec["settings"]["camera"] = args.camera
             else:
                 spec["settings"].pop("camera", None)
-        if args.action == "validate" or args.dry_run:
-            if args.action == "validate" and args.metadata_only:
+        if spec["type"] == "egoexo_heldout" and args.action == "run" and args.dry_run:
+            if args.overwrite:
+                parser.error("Use a new --run-id or --resume for held-out statistics.")
+            runs.execute(root, spec, scratch, args.resume, statistics_only=True)
+        elif args.action == "validate" or args.dry_run:
+            if spec["type"] == "egoexo_heldout":
+                from .heldout.experiment import validate
+
+                plans = validate(spec["settings"], metadata_only=args.metadata_only)
+            elif args.action == "validate" and args.metadata_only:
                 if spec["type"] != "egoexo":
                     parser.error("--metadata-only requires an Ego-Exo4D configuration.")
                 plans = runs.egoexo.selection_plan(spec["settings"])

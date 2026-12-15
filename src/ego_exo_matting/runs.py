@@ -88,6 +88,8 @@ def _clear_run(root, spec, scratch):
     settings = spec["settings"]
     data = settings.get("dataset", {})
     protected = [Path.cwd(), scratch, *_checkpoints(settings)]
+    if spec["type"] == "egoexo_heldout" and "manifest" in settings["selection"]:
+        protected.append(settings["selection"]["manifest"])
     protected.extend(data[k] for k in ("path", "root", "annotations") if k in data)
     for model in settings.get("models", []):
         protected.append(model["python"])
@@ -125,7 +127,7 @@ def _clear_run(root, spec, scratch):
 
 
 @contextmanager
-def run_session(root, spec, scratch, resume, *, overwrite=False):
+def run_session(root, spec, scratch, resume, *, overwrite=False, statistics_only=False):
     if resume and overwrite:
         raise ValueError("Choose either --resume or --overwrite.")
     if overwrite and (
@@ -167,9 +169,12 @@ def run_session(root, spec, scratch, resume, *, overwrite=False):
         )
         if record["config_sha256"] != sha256(snapshot):
             raise ValueError(f"Changed run snapshot: {snapshot}")
-        assets = {path: sha256(Path(path)) for path in _checkpoints(spec["settings"])}
-        if record.setdefault("checkpoint_sha256", assets) != assets:
-            raise ValueError(f"Model weights changed. Choose a new --run-id: {root}")
+        if statistics_only and "checkpoint_sha256" in record:
+            raise ValueError("This run has already started inference. See statistics.json.")
+        if not statistics_only:
+            assets = {path: sha256(Path(path)) for path in _checkpoints(spec["settings"])}
+            if record.setdefault("checkpoint_sha256", assets) != assets:
+                raise ValueError(f"Model weights changed. Choose a new --run-id: {root}")
         if record["attempts"] and "finished" not in record["attempts"][-1]:
             record["attempts"][-1]["status"] = "interrupted"
         attempt = {
@@ -197,7 +202,7 @@ def run_session(root, spec, scratch, resume, *, overwrite=False):
             try:
                 print(f"Run directory: {root}", flush=True)
                 yield stage
-                record["status"] = "completed"
+                record["status"] = "prepared" if statistics_only else "completed"
             except BaseException as exc:
                 record["status"] = "failed"
                 attempt["error"] = f"{type(exc).__name__}: {exc}"
@@ -219,12 +224,18 @@ def validate(path, spec, scratch):
     return experiment.prepare_batch(config) if config.is_batch else experiment.prepare(config)[2]
 
 
-def execute(root, spec, scratch, resume, *, overwrite=False):
+def execute(root, spec, scratch, resume, *, overwrite=False, statistics_only=False):
     settings = spec["settings"]
     path = root / "config.json"
     kind = spec["type"]
-    with run_session(root, spec, scratch, resume, overwrite=overwrite) as stage:
-        if kind == "egoexo":
+    with run_session(
+        root, spec, scratch, resume, overwrite=overwrite, statistics_only=statistics_only
+    ) as stage:
+        if kind == "egoexo_heldout":
+            from .heldout.experiment import run
+
+            run(root, settings, stage, statistics_only=statistics_only)
+        elif kind == "egoexo":
             stage("prepare")
             egoexo.process(
                 path, settings, validate=False, resume=resume, scratch=scratch, stage=stage
@@ -264,7 +275,13 @@ def saved_config(root: Path):
 
 def evaluate(root: Path, *, retained_only=False, acceptance_threshold=None):
     spec = saved_config(root)
-    if spec["type"] == "matting":
+    if spec["type"] == "egoexo_heldout":
+        from .heldout.experiment import report
+
+        if retained_only or acceptance_threshold is not None:
+            raise ValueError("Held-out evaluation reports unfiltered predictions.")
+        report(root)
+    elif spec["type"] == "matting":
         if retained_only or acceptance_threshold is not None:
             raise ValueError("The paired matting protocol does not filter predictions.")
         config = parse_matting(root / "config.json", spec["settings"])
@@ -287,6 +304,10 @@ def evaluate(root: Path, *, retained_only=False, acceptance_threshold=None):
 
 def status(root: Path):
     record = read_json(root / "run.json")
+    if record["type"] == "egoexo_heldout":
+        from .heldout.experiment import progress
+
+        return {**record, **progress(root)}
     progress = []
     patterns = {
         "matting": ["sequences/*/propagation/run.json"],

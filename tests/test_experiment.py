@@ -142,7 +142,12 @@ def test_skipped_interval_requires_no_target_and_contributes_no_scores(config_pa
     del data["sequences"]["synthetic"]["frames"][1]["annotation"]
     path.write_text(json.dumps(data))
     config = load_config(config_path)
-    config = replace(config, interpolation=replace(config.interpolation, allow_empty_anchors=True))
+    config = replace(
+        config,
+        interpolation=replace(
+            config.interpolation, allow_empty_anchors=True, visibility_aware=True
+        ),
+    )
     output = run_experiment(config)
     assert CopyMaskModel.calls == [(3, 0), (1, 0), (1, 3)]
     report = evaluate_scores(output)
