@@ -1,0 +1,4 @@
+# Used by scripts/gpu_smoke.py. Read the actual held-out paths and model.
+experiment: egoexo_heldout.yaml
+environment: ../environments/cluster.yaml
+optional_paths: [third_party, python]
