@@ -400,3 +400,67 @@ def test_videomatte_adapter_matches_frame_identity(tmp_path):
     (root / "pha/0002.png").rename(root / "pha/0003.png")
     with pytest.raises(ValueError, match="identities"):
         dataset.load_sequence(dataset.sequence_names[0])
+
+
+def test_common_matting_cli_restarts_interrupted_arm(alpha_experiment, monkeypatch):
+    import shutil
+
+    pytest.importorskip("torch")
+    from ego_exo_matting.commands import main
+
+    base = alpha_experiment.source.parent
+    raw = dict(alpha_experiment.raw)
+    raw.pop("output_dir")
+    raw["propagation_config"] = json.loads((base / "propagation.json").read_text())
+    spec = {"name": "paired", "type": "matting", "run_id": "test", "settings": raw}
+    path = base / "config.yaml"
+    write_json(path, spec)
+    env = base / "local.yaml"
+    env.write_text("outputs: out\nscratch: tmp\n")
+    args = ["run", str(path), "--env", str(env)]
+    root = base / "out/paired/test"
+    monkeypatch.setattr("ego_exo_matting.models.sam2.SAM2Propagator", lambda cfg: SeedPropagator())
+    monkeypatch.setattr("ego_exo_matting.experiment.environment_info", lambda: {})
+    calls = []
+
+    class InterruptOnce(MaskAsMatte):
+        def predict(self, video, masks):
+            calls.append(video.name)
+            for item in super().predict(video, masks):
+                yield item
+                if len(calls) == 2:
+                    raise RuntimeError("timeout")
+
+    def worker(command, log):
+        request = Path(command[-1])
+        if "ego_exo_matting.matting.worker" in command:
+            run_worker(request, InterruptOnce(), resume="--resume" in command)
+        else:
+            run_experiment(load_mask_config(request), resume="--resume" in command)
+
+    monkeypatch.setattr("ego_exo_matting.matting.experiment._subprocess", worker)
+    with pytest.raises(RuntimeError, match="timeout"):
+        main(args)
+    assert len(list(root.glob("predictions/*/*/*/checkpoint.json"))) == 1
+    main([*args, "--resume"])
+    assert len(calls) == 5
+    main(["evaluate", str(root)])
+    report = json.loads((root / "evaluation/summary.json").read_text())
+    assert report["paired_frames_per_model"] == 5
+    if shutil.which("ffmpeg"):
+        main(
+            [
+                "render",
+                str(root),
+                "--sequence",
+                "static/clip",
+                "--model",
+                "model_a",
+                "--panels",
+                "gt_alpha",
+                "dense_alpha",
+                "alpha",
+                "cutout",
+            ]
+        )
+        assert len(list(root.glob("visualizations/**/*.mp4"))) == 1

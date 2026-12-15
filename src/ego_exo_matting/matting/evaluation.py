@@ -1,64 +1,34 @@
 """Score paired saved alpha predictions; no model, RGB decoding or inference needed."""
 
-import csv
-import json
 from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 
-from ego_exo_matting.artifacts import sha256, write_json
+from ego_exo_matting.artifacts import write_csv, write_json
 from ego_exo_matting.datasets.alpha import load_alpha
 
 from .config import MattingExperimentConfig
 from .experiment import load_prepared
 from .metrics import MattingMetrics
+from .outputs import ARMS, load_prediction, prediction_root
 
 METRICS = ("sad", "mse", "grad", "conn")
-ARMS = ("dense_gt", "sparse_propagated")
 
 
 def _means(rows):
     return {metric: float(np.mean([row[metric] for row in rows])) for metric in METRICS}
 
 
-def evaluate(config: MattingExperimentConfig) -> dict:
+def evaluate(config: MattingExperimentConfig, *, output: Path | None = None) -> dict:
     manifest = load_prepared(config)
     scorer = MattingMetrics(config.metrics)
     rows = []
     per_sequence = []
     for model in config.models:
-        root = config.output_dir / "predictions" / model["id"]
-        job = json.loads((root / "job.json").read_text())
-        request_path = config.output_dir / "requests" / f"{model['id']}.json"
-        if (
-            job["status"] != "completed"
-            or job["model"] != model
-            or job["request_sha256"] != sha256(request_path)
-        ):
-            raise ValueError(f"Incomplete/incompatible model output: {root}")
-        request = json.loads(request_path.read_text())
-        for path, digest in request["input_sha256"].items():
-            if sha256(Path(path)) != digest:
-                raise ValueError(f"Model input changed since prediction: {path}")
-        index_entries = {(entry["sequence"], entry["arm"]): entry for entry in job["predictions"]}
-        if len(index_entries) != len(manifest["sequences"]) * 2:
-            raise ValueError("Missing/duplicate prediction index entries.")
+        root = prediction_root(config.output_dir, model, manifest)
         for sequence in manifest["sequences"]:
             frame_rows = {arm: [] for arm in ARMS}
-            for arm in ARMS:
-                entry = index_entries[(sequence["name"], arm)]
-                if (
-                    entry["key"] != sequence["key"]
-                    or entry["frame_indices"] != sequence["covered_indices"]
-                ):
-                    raise ValueError(
-                        "Prediction frame identities do not match the paired protocol."
-                    )
-                directory = root / sequence["key"] / arm
-                expected = {f"{index:06d}.npz" for index in sequence["covered_indices"]}
-                if {p.name for p in directory.iterdir()} != expected:
-                    raise ValueError(f"Missing/unexpected predicted alpha files: {directory}")
             # Load each reference once. GT alpha never enters either model worker.
             for index in sequence["evaluation_indices"]:
                 frame = sequence["frames"][index]
@@ -67,10 +37,7 @@ def evaluate(config: MattingExperimentConfig) -> dict:
                 reference = load_alpha(Path(frame["alpha"]), shape)
                 for arm in ARMS:
                     path = root / sequence["key"] / arm / f"{index:06d}.npz"
-                    with np.load(path, allow_pickle=False) as saved:
-                        if set(saved.files) != {"alpha"}:
-                            raise ValueError(f"Expected a single float alpha array: {path}")
-                        scores = scorer(saved["alpha"], reference)
+                    scores = scorer(load_prediction(path, shape), reference)
                     row = {
                         "model": model["id"],
                         "sequence": sequence["name"],
@@ -130,12 +97,9 @@ def evaluate(config: MattingExperimentConfig) -> dict:
         "aggregates": aggregates,
         "sequences": per_sequence,
     }
-    output = config.output_dir / "matting_scores"
+    output = output or config.output_dir / "matting_scores"
     output.mkdir(exist_ok=True)
     for name, items in (("frame_scores.csv", rows), ("sequence_scores.csv", per_sequence)):
-        with (output / name).open("w", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=list(items[0]))
-            writer.writeheader()
-            writer.writerows(items)
+        write_csv(output / name, items)
     write_json(output / "summary.json", report)
     return report

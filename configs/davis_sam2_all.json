@@ -10,8 +10,8 @@
   "object_id": "all",
   "anchor_stride": 24,
   "model": {
-    "config": "configs/sam2.1/sam2.1_hiera_t.yaml",
-    "checkpoint": "../checkpoints/sam2.1_hiera_tiny.pt",
+    "config": "configs/sam2.1/sam2.1_hiera_l.yaml",
+    "checkpoint": "../checkpoints/sam2.1_hiera_large.pt",
     "device": "cuda",
     "precision": "float32",
     "postprocessing": false,
@@ -32,5 +32,5 @@
     "logit_storage": "uncompressed"
   },
   "seed": 0,
-  "output_dir": "../outputs/davis_all_run"
+  "output_dir": "../outputs/davis_all_run_hiera_l"
 }

@@ -1,0 +1,6 @@
+datasets: ../../datasets
+checkpoints: ../../checkpoints
+outputs: ../../outputs
+scratch: ../../tmp
+third_party: ../../third_party
+python: ../../.venv/bin/python

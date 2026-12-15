@@ -19,13 +19,14 @@ def main() -> None:
         action="store_true",
         help="Replace the configured output directory and all its contents before running.",
     )
+    parser.add_argument("--resume", action="store_true")
     arguments = parser.parse_args()
     config = load_config(arguments.config)
     if arguments.dry_run:
         info = prepare_batch(config) if config.is_batch else prepare(config)[2]
         print(json.dumps(info, indent=2))
     else:
-        output = run_experiment(config, overwrite=arguments.overwrite)
+        output = run_experiment(config, overwrite=arguments.overwrite, resume=arguments.resume)
         print(f"Results written to {output}")
 
 

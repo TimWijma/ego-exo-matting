@@ -12,7 +12,7 @@ def _read(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
-def _run_paths(root: Path) -> list[tuple[Path, tuple[str, int] | None]]:
+def run_paths(root: Path) -> list[tuple[Path, tuple[str, int] | None]]:
     if not (root / "batch.json").is_file():
         return [(root, None)]
     batch = _read(root / "batch.json")
@@ -238,7 +238,7 @@ def evaluate_scores(
     root = Path(run_dir).resolve()
     objects = [
         _load_object(path, identity, retained_only if acceptance_threshold is None else False)
-        for path, identity in _run_paths(root)
+        for path, identity in run_paths(root)
     ]
     identities = [(item["sequence"], item["object_id"]) for item in objects]
     if len(set(identities)) != len(identities):

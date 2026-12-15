@@ -1,0 +1,3 @@
+type: egoexo
+root: ${datasets}/egoexo
+annotations: ${datasets}/egoexo/annotations/relations_train.json

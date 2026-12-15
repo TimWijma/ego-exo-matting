@@ -1,6 +1,6 @@
 """Run single-video or batch experiments through the same dataset/model interfaces."""
 
-import csv
+import json
 import random
 import shutil
 from dataclasses import asdict, dataclass, replace
@@ -9,12 +9,14 @@ from time import perf_counter
 
 import numpy as np
 
-from .artifacts import environment_info, save_interval, sha256, write_json
+from .artifacts import environment_info, read_json, sha256, write_csv, write_json
+from .checkpoints import commit_interval, frame_manifest, restore
 from .config import ExperimentConfig
 from .datasets import AnnotatedSequence, DAVISDataset, ManifestDataset
 from .interpolation import InterpolationResult, interpolate_interval
 from .metrics import MaskScore, mean_score, score_mask
 from .models.base import PropagationModel
+from .models.factory import AdapterConfig, build_model
 
 
 @dataclass(frozen=True)
@@ -182,9 +184,12 @@ def _seed_random_generators(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _create_output_directory(config: ExperimentConfig, *, overwrite: bool) -> None:
+def _create_output_directory(config: ExperimentConfig, *, overwrite: bool, resume: bool) -> None:
     output = config.output_dir
     exists = output.exists()
+    # A kill may occur between mkdir and publishing the first run metadata.
+    if resume and output.is_dir() and not any(output.iterdir()):
+        return
     if overwrite:
         configured = config.source.parent / config.raw["output_dir"]
         if output.is_symlink() or (configured.is_symlink() and configured.resolve() == output):
@@ -218,19 +223,24 @@ def _create_output_directory(config: ExperimentConfig, *, overwrite: bool) -> No
     output.mkdir(parents=True)
 
 
-def run_experiment(config: ExperimentConfig, *, overwrite: bool = False) -> Path:
+def run_experiment(
+    config: ExperimentConfig, *, overwrite: bool = False, resume: bool = False
+) -> Path:
     """Preserve the single-run layout, or resolve either list/'all' selector to a batch."""
+    if resume and overwrite:
+        raise ValueError("Cannot both resume and overwrite a run.")
     if config.is_batch:
-        return _run_batch(config, overwrite=overwrite)
-    return _run_sequence(config, overwrite=overwrite)
+        return _run_batch(config, overwrite=overwrite, resume=resume)
+    return _run_sequence(config, overwrite=overwrite, resume=resume)
 
 
-def _run_batch(config: ExperimentConfig, *, overwrite: bool) -> Path:
+def _run_batch(config: ExperimentConfig, *, overwrite: bool, resume: bool) -> Path:
     run_started = perf_counter()
-    print("Validating selected videos, objects, and anchors before loading SAM 2...", flush=True)
+    print(
+        "Validating selected videos, objects, and anchors before loading the model...", flush=True
+    )
     jobs = _prepare_jobs(config)
     info = _batch_info(config, jobs)
-    _create_output_directory(config, overwrite=overwrite)
     metadata = {
         "status": "running",
         "config_path": str(config.source),
@@ -247,17 +257,27 @@ def _run_batch(config: ExperimentConfig, *, overwrite: bool) -> Path:
         ],
     }
     manifest_path = config.output_dir / "batch.json"
+    if resume and manifest_path.exists():
+        previous = read_json(manifest_path)
+        if previous["config"] != config.raw or previous["data"] != info:
+            raise ValueError("Batch settings or selected objects changed.")
+        for entry in previous["runs"]:
+            if (
+                entry["status"] == "completed"
+                and not (Path(entry["output_dir"]) / "run.json").is_file()
+            ):
+                raise ValueError(f"Missing completed run: {entry}")
+    else:
+        _create_output_directory(config, overwrite=overwrite, resume=resume)
     write_json(manifest_path, metadata)
     current = None
     try:
-        from .models.sam2 import SAM2Propagator
-
         _seed_random_generators(config.seed)
         stage_started = perf_counter()
-        model = SAM2Propagator(config.model)
+        model = build_model(config.model)
         metadata["model_load_seconds"] = perf_counter() - stage_started
         print(
-            f"SAM 2 loaded once for {len(jobs)} video/object runs "
+            f"Propagation model loaded once for {len(jobs)} video/object runs "
             f"in {metadata['model_load_seconds']:.2f}s.",
             flush=True,
         )
@@ -270,7 +290,7 @@ def _run_batch(config: ExperimentConfig, *, overwrite: bool) -> Path:
                 f"Run {index}/{len(jobs)}: {job.config.sequence}, object {job.config.object_id}",
                 flush=True,
             )
-            _run_sequence(job.config, model=model, prepared=job)
+            _run_sequence(job.config, model=model, prepared=job, resume=resume)
             current["status"] = "completed"
             write_json(manifest_path, metadata)
     except Exception as error:
@@ -294,9 +314,9 @@ def _run_sequence(
     model: PropagationModel | None = None,
     prepared: _PreparedRun | None = None,
     overwrite: bool = False,
+    resume: bool = False,
 ) -> Path:
     run_started = perf_counter()
-    from .models.sam2 import SAM2Propagator
 
     _seed_random_generators(config.seed)
     timings = {"imports_seconds": perf_counter() - run_started, "intervals": []}
@@ -305,10 +325,10 @@ def _run_sequence(
     sequence, anchors, info = job.sequence, job.anchors, job.info
     timings["prepare_seconds"] = perf_counter() - stage_started
     stage_started = perf_counter()
-    _create_output_directory(config, overwrite=overwrite)
     metadata = {
         "status": "running",
-        "method": "VISOR-inspired bidirectional SAM 2 with timestamp-weighted logit fusion",
+        "method": "VISOR-inspired bidirectional propagation with timestamp-weighted logit fusion",
+        "backend": config.model.backend if isinstance(config.model, AdapterConfig) else "sam2",
         "config_path": str(config.source),
         "config": config.raw,
         "effective_settings": {
@@ -324,25 +344,55 @@ def _run_sequence(
         },
         "checkpoint_sha256": sha256(config.model.checkpoint),
         "data": info,
-        "frame_manifest": [
-            {"index": index, **asdict(frame), "annotation": sequence.annotation_paths.get(index)}
-            for index, frame in enumerate(sequence.video.frames)
-        ],
+        "frame_manifest": frame_manifest(sequence),
+        "void_label": sequence.void_label,
     }
+    environment = (
+        environment_info(adapter=config.model.backend)
+        if isinstance(config.model, AdapterConfig)
+        else environment_info()
+    )
+    restored = {}
+    if resume and (config.output_dir / "run.json").is_file():
+        restored = restore(
+            config.output_dir, json.loads(json.dumps(metadata, default=str)), environment
+        )
+        previous = read_json(config.output_dir / "run.json")
+        if previous["status"] == "completed":
+            reports = ["summary.json"] + (["frame_scores.csv"] if config.evaluate else [])
+            for filename in reports:
+                if sha256(config.output_dir / filename) != previous["report_sha256"][filename]:
+                    raise ValueError(f"Changed report: {filename}")
+            print(f"Verified completed run: {config.output_dir}", flush=True)
+            return config.output_dir
+        metadata["previous_devices"] = previous.get("previous_devices", [])
+        if (config.output_dir / "environment.json").exists():
+            metadata["previous_devices"].append(
+                read_json(config.output_dir / "environment.json").get("cuda_devices")
+            )
+    else:
+        _create_output_directory(config, overwrite=overwrite, resume=resume)
     write_json(config.output_dir / "run.json", metadata)
     rows = []
     decisions = []
     try:
-        write_json(config.output_dir / "environment.json", environment_info())
+        write_json(config.output_dir / "environment.json", environment)
         timings["provenance_seconds"] = perf_counter() - stage_started
         timings["model_reused"] = model is not None
         timings["model_load_seconds"] = 0.0
-        if model is None:
+        if model is None and len(restored) < len(anchors) - 1:
             stage_started = perf_counter()
-            model = SAM2Propagator(config.model)
+            model = build_model(config.model)
             timings["model_load_seconds"] = perf_counter() - stage_started
-            print(f"SAM 2 loaded in {timings['model_load_seconds']:.2f}s.", flush=True)
+            print(f"Propagation model loaded in {timings['model_load_seconds']:.2f}s.", flush=True)
         for start, end in zip(anchors, anchors[1:]):
+            if start in restored:
+                cached = restored[start]
+                rows.extend(cached["rows"])
+                decisions.append({key: cached[key] for key in ("start", "end", "accepted")})
+                timings["intervals"].append({"start": start, "end": end, "reused": True})
+                print(f"Verified completed interval {start}..{end}", flush=True)
+                continue
             print(
                 f"Interpolating {config.sequence}, object {config.object_id}, "
                 f"frames {start}..{end}",
@@ -365,14 +415,15 @@ def _run_sequence(
                 flush=True,
             )
             stage_started = perf_counter()
-            directory = config.output_dir / f"interval_{start:06d}_{end:06d}"
-            save_interval(directory, video, result, config.artifacts)
-            interval_times["artifacts_seconds"] = perf_counter() - stage_started
-            decisions.append({"start": start, "end": end, "accepted": result.accepted})
-            stage_started = perf_counter()
-            if config.evaluate:
-                rows.extend(_evaluate_interval(sequence, result, start, end, config))
+            scores = (
+                _evaluate_interval(sequence, result, start, end, config) if config.evaluate else []
+            )
             interval_times["evaluation_seconds"] = perf_counter() - stage_started
+            stage_started = perf_counter()
+            commit_interval(config.output_dir, video, result, config, scores, interval_times)
+            interval_times["artifacts_seconds"] = perf_counter() - stage_started
+            rows.extend(scores)
+            decisions.append({"start": start, "end": end, "accepted": result.accepted})
             timings["intervals"].append(interval_times)
             print(
                 f"  Saved: {interval_times['artifacts_seconds']:.2f}s; "
@@ -380,10 +431,7 @@ def _run_sequence(
                 flush=True,
             )
         if rows:
-            with (config.output_dir / "frame_scores.csv").open("w", newline="") as stream:
-                writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
-                writer.writeheader()
-                writer.writerows(rows)
+            write_csv(config.output_dir / "frame_scores.csv", rows)
         count = sum(item["end"] - item["start"] - 1 for item in decisions)
         retained = sum(
             item["end"] - item["start"] - 1 for item in decisions if item["accepted"] is not False
@@ -398,6 +446,8 @@ def _run_sequence(
             "aggregation": "frame mean for this single object/sequence; anchors excluded",
         }
         write_json(config.output_dir / "summary.json", summary)
+        reports = ["summary.json"] + (["frame_scores.csv"] if config.evaluate else [])
+        metadata["report_sha256"] = {name: sha256(config.output_dir / name) for name in reports}
     except Exception as error:
         metadata["status"] = "failed"
         metadata["error"] = f"{type(error).__name__}: {error}"

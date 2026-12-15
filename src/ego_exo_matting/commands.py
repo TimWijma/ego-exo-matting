@@ -1,0 +1,117 @@
+"""Public command line for all experiments."""
+
+import argparse
+import json
+import shlex
+from pathlib import Path
+
+from . import runs
+from .settings import resolve
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="eem", description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name in ("validate", "run"):
+        cmd = commands.add_parser(
+            name, help="Check inputs" if name == "validate" else "Run inference"
+        )
+        cmd.add_argument("config", type=Path)
+        cmd.add_argument("--env", default="local", help="Profile name or environment YAML path")
+        cmd.add_argument("--run-id", help="Choose a distinct output directory")
+        if name == "validate":
+            cmd.add_argument(
+                "--metadata-only",
+                action="store_true",
+                help="List paired Ego-Exo4D tracks before staging videos",
+            )
+        if name == "run":
+            cmd.add_argument(
+                "--resume", action="store_true", help="Verify and reuse completed work"
+            )
+            cmd.add_argument("--dry-run", action="store_true", help="Same as validate")
+    commands.add_parser("status", help="Show run progress").add_argument("run", type=Path)
+    cmd = commands.add_parser("evaluate", help="Score saved predictions")
+    cmd.add_argument("run", type=Path)
+    cmd.add_argument("--retained-only", action="store_true")
+    cmd.add_argument("--acceptance-threshold", type=float)
+    cmd = commands.add_parser("render", help="Render saved predictions without inference")
+    cmd.add_argument("run", type=Path)
+    cmd.add_argument("--sequence", help="Exact sequence name, including partition or take")
+    cmd.add_argument(
+        "--object",
+        dest="object_id",
+        nargs="?",
+        const="",
+        metavar="OBJECT",
+        help="Instance ID or Relations name. Leave empty to list matching objects.",
+    )
+    cmd.add_argument(
+        "--camera",
+        nargs="?",
+        const="",
+        help="Ego-Exo4D camera. Leave empty to list matching cameras.",
+    )
+    cmd.add_argument("--model")
+    cmd.add_argument(
+        "--panels",
+        nargs="*",
+        metavar="PANEL",
+        help="Panels in display order. Leave empty to list the panels available for this run.",
+    )
+    cmd.add_argument("--opacity", type=float, default=0.45)
+    cmd.add_argument("--fps", type=float, help="Playback only, no frame resampling")
+    cmd.add_argument("--output-dir", type=Path)
+    cmd.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args(argv)
+    if args.action in ("validate", "run"):
+        root, spec, scratch = resolve(args.config, args.env, args.run_id)
+        if args.action == "validate" or args.dry_run:
+            if args.action == "validate" and args.metadata_only:
+                if spec["type"] != "egoexo":
+                    parser.error("--metadata-only requires an Ego-Exo4D configuration.")
+                plans = runs.egoexo.selection_plan(spec["settings"])
+            else:
+                plans = runs.validate(args.config.resolve(), spec, scratch)
+            print(json.dumps({"directory": str(root), "plan": plans}, indent=2))
+        else:
+            runs.execute(root, spec, scratch, args.resume)
+    elif args.action == "status":
+        print(json.dumps(runs.status(args.run.resolve()), indent=2))
+    elif args.action == "evaluate":
+        runs.evaluate(
+            args.run.resolve(),
+            retained_only=args.retained_only,
+            acceptance_threshold=args.acceptance_threshold,
+        )
+    elif args.action == "render":
+        from .visualization import TITLES, render, render_choices
+
+        requested = {
+            "object": args.object_id == "",
+            "camera": args.camera == "",
+            "panels": args.panels == [] or args.panels == [""],
+        }
+        if any(requested.values()):
+            choices = render_choices(
+                args.run.resolve(),
+                sequence=args.sequence,
+                object_id=args.object_id or None,
+                camera=args.camera or None,
+            )
+            for flag, show in requested.items():
+                if not show:
+                    continue
+                if flag not in choices:
+                    print(f"--{flag} is unavailable for this run type.")
+                elif not choices[flag]:
+                    print(f"No matching values for --{flag}.")
+                else:
+                    print(f"Available values for --{flag}")
+                    for value in choices[flag]:
+                        label = f"  {TITLES[value]}" if flag == "panels" else ""
+                        print(f"  {shlex.quote(str(value))}{label}")
+            return
+
+        options = {k: v for k, v in vars(args).items() if k not in ("action", "run")}
+        render(args.run.resolve(), **options)

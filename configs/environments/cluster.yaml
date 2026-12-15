@@ -1,0 +1,6 @@
+datasets: ${DATASET_ROOT}
+checkpoints: ${CHECKPOINT_ROOT}
+outputs: ${OUTPUT_ROOT}
+scratch: ${SCRATCH_ROOT}
+third_party: ${THIRD_PARTY_ROOT}
+python: ${MATTING_PYTHON}

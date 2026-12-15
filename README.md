@@ -4,13 +4,28 @@ Sparse-to-dense object mask propagation and mask-guided alpha matting experiment
 for ego-exo matting research. The propagation stage generates segmentation
 pseudo-labels; the matting stage predicts and evaluates soft alpha mattes.
 
-For the VideoMatte sparse/dense-mask comparison with SAM2Matting, see
-[the matting experiment guide](docs/matting.md). Start with:
+## Common experiment commands
+
+Use [the experiment guide](docs/experiments.md) for new runs, cluster paths,
+SLURM submission, resuming, evaluation and rendering. The editable install below
+provides `eem`. The same commands work with `python -m ego_exo_matting`.
 
 ```bash
-.venv/bin/python scripts/setup_sam2matting.py
-.venv/bin/python matting_experiment.py --config configs/videomatte_matting.json
+source .venv/bin/activate
+eem validate configs/experiments/davis.yaml
+eem run configs/experiments/davis.yaml --resume
+run=outputs/davis_propagation/bmx-trees
+eem status "$run"
+eem evaluate "$run"
+eem render "$run" --panels rgb gt_overlay overlay
 ```
+
+The example requires DAVIS and the SAM 2.1 Large checkpoint. The other YAML
+experiments cover DAVIS validation, Ego-Exo4D and paired VideoMatte matting.
+For [Ego-Exo4D subsets](docs/experiments.md#select-ego-exo4d-takes), preview matching object tracks with
+`eem validate configs/experiments/egoexo.yaml --metadata-only`.
+See [the matting guide](docs/matting.md) for the paired protocol and metric definitions.
+The JSON commands below describe the older individual runners and their output layouts.
 
 The implementation adapts the dense annotation procedure in
 [EPIC-KITCHENS VISOR, §3.4 and Appendix G](https://arxiv.org/html/2209.13064)
@@ -42,7 +57,8 @@ cannot be provided, rather than silently accepting a missing extension.
 It excludes this editable project; install the project with `uv pip install --no-deps -e .`
 after installing that lock file. Other platforms may need different PyTorch wheels.
 
-Download the tiny SAM 2.1 checkpoint used by the example:
+The DAVIS and Ego-Exo4D YAML examples expect `checkpoints/sam2.1_hiera_large.pt`.
+For VideoMatte propagation, download SAM 2.1 Tiny.
 
 ```bash
 mkdir -p checkpoints
@@ -72,8 +88,8 @@ Run the experiment:
 python -m ego_exo_matting --config configs/davis_sam2.json
 ```
 
-The example selects object 1 in the DAVIS sequence `bear`, with masks
-at frame indices 0 and 24. Frames 1–23 are withheld from inference and used only
+The example selects object 1 in the DAVIS sequence `bmx-trees`, with masks
+at frame indices 0 and 72. Frames 1–71 are withheld from inference and used only
 for evaluation afterward. `dataset.split` is set to `"all"`, allowing sequences
 from both the official train and validation lists for propagation evaluation.
 You can still select `"train"` or `"val"` to restrict the available sequences.
@@ -201,8 +217,8 @@ must match uniform source timestamps; this exporter does not silently resample.
 ## Render saved propagation masks
 
 ```bash
-.venv/bin/python scripts/render_masks.py outputs/davis_india
-.venv/bin/python scripts/render_masks.py outputs/davis_india --masks-only
+.venv/bin/python scripts/render_masks.py outputs/davis_bmx-trees
+.venv/bin/python scripts/render_masks.py outputs/davis_bmx-trees --masks-only
 ```
 
 Pass the completed folder containing `run.json`, `summary.json`, and the saved
@@ -214,9 +230,14 @@ saved PNGs alone. Both modes use the saved timestamps and require uniform frame
 spacing and FFmpeg with `libx264`. The previews include saved masks from rejected
 intervals for inspection. Use `--overwrite` to replace the selected preview MP4.
 
-For a ground-truth comparison of a completed run, call `export_comparison_videos`
-in `ego_exo_matting.video`, passing its `AnnotatedSequence`, `run_dir`, a fresh
-`output_dir`, and `fps`.
+For a completed DAVIS run, `--compare` writes `comparison.mp4` with ground truth
+on the left and the saved masks on the right, both overlaid on RGB. Combine it
+with `--masks-only` (also `--only-masks`) to write `masks_comparison.mp4`. The
+comparison selects the run's object ID and displays DAVIS void pixels in gray.
+
+For a three-panel comparison that also shows the original RGB, call
+`export_comparison_videos` in `ego_exo_matting.video`, passing its
+`AnnotatedSequence`, `run_dir`, a fresh `output_dir`, and `fps`.
 
 ## Experimental settings
 

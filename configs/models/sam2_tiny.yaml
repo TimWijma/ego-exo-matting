@@ -1,0 +1,8 @@
+config: configs/sam2.1/sam2.1_hiera_t.yaml
+checkpoint: ${checkpoints}/sam2.1_hiera_tiny.pt
+device: cuda
+precision: float32
+postprocessing: false
+offload_video_to_cpu: true
+offload_state_to_cpu: false
+cache_image_features: true

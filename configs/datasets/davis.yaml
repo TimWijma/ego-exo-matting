@@ -1,0 +1,4 @@
+type: davis
+root: ${datasets}/DAVIS
+resolution: 480p
+fps: 24.0

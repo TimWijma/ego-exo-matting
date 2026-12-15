@@ -1,0 +1,16 @@
+name: davis_propagation
+run_id: bmx-trees
+type: propagation
+settings:
+  dataset:
+    include: ../datasets/davis.yaml
+    split: all
+  sequence: bmx-trees
+  object_id: 1
+  anchors: [0, 72]
+  model: {include: ../models/sam2_tiny.yaml}
+  interpolation: {include: ../methods/bidirectional.yaml}
+  evaluate: true
+  artifacts: {logit_storage: uncompressed}
+  seed: 0
+  

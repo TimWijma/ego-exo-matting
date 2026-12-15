@@ -389,3 +389,17 @@ def test_overwrite_protects_manifest_inputs_and_symlink_targets(
     with pytest.raises(ValueError, match="symbolic link"):
         run_experiment(config, overwrite=True)
     assert target.is_file()
+
+
+def test_resume_verifies_finished_batch_objects_before_retrying_failure(batch_config_path, backend):
+    config = load_config(batch_config_path)
+    backend.fail_sequence = "second"
+    with pytest.raises(RuntimeError, match="test inference failure"):
+        run_experiment(config)
+    backend.fail_sequence = None
+    run_experiment(config, resume=True)
+    assert len(backend.instances[-1].seeds) == 4
+    first = config.output_dir / "first/object_2/interval_000000_000002/checkpoint.json"
+    first.write_text("{}")
+    with pytest.raises(ValueError, match="Changed interval checkpoint"):
+        run_experiment(config, resume=True)

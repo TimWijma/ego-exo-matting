@@ -1,0 +1,10 @@
+id: sam2matting_tiny
+backend: sam2matting
+python: ${python}
+options:
+  repository: ${third_party}/SAM2Matting
+  revision: 73dd721d77b56749248aefe5e8824d7f61b9d13c
+  checkpoint: ${checkpoints}/SAM2Matting-SAM2.1Tiny.pt
+  config: configs/sam2matting-sam2.1tiny.yaml
+  device: cuda
+  precision: bfloat16

@@ -14,7 +14,9 @@ from PIL import Image
 
 from ego_exo_matting.artifacts import sha256, write_json
 
+from ..artifacts import load_saved_mask_frames
 from .config import MattingExperimentConfig, load_propagation_settings
+from .outputs import prediction_root
 
 
 def resolve_run_directory(config: MattingExperimentConfig) -> MattingExperimentConfig:
@@ -78,10 +80,10 @@ def preflight(config: MattingExperimentConfig) -> list[dict]:
     return plans
 
 
-def prepare(config: MattingExperimentConfig) -> Path:
+def prepare(config: MattingExperimentConfig, *, managed=False) -> Path:
     plans = preflight(config)
     root = config.output_dir
-    root.mkdir(parents=True, exist_ok=False)
+    root.mkdir(parents=True, exist_ok=managed)
     manifest = {
         "status": "preparing",
         "config": config.raw,
@@ -99,7 +101,7 @@ def prepare(config: MattingExperimentConfig) -> Path:
             sequence = config.dataset.load_sequence(plan["name"])
             directory = root / "sequences" / plan["key"]
             mask_dir = directory / "dense_binary"
-            mask_dir.mkdir(parents=True)
+            mask_dir.mkdir(parents=True, exist_ok=managed)
             frames, sparse_frames = [], []
             for index, frame in enumerate(sequence.video.frames):
                 mask_path = mask_dir / f"{index:06d}.png"
@@ -148,6 +150,8 @@ def prepare(config: MattingExperimentConfig) -> Path:
                     **plan,
                     "frames": frames,
                     "propagation_config": str(directory / "propagation.json"),
+                    "propagation_sha256": sha256(directory / "propagation.json"),
+                    "sparse_manifest_sha256": sha256(sparse_path),
                 }
             )
         manifest["status"] = "prepared"
@@ -186,6 +190,12 @@ def load_prepared(config: MattingExperimentConfig) -> dict:
         raise ValueError("Propagation template changed; use a new output directory.")
     # Protect resume/re-evaluation from silently changed RGB, reference or binary inputs.
     for sequence in manifest["sequences"]:
+        path = Path(sequence["propagation_config"])
+        if "propagation_sha256" in sequence and (
+            sha256(path) != sequence["propagation_sha256"]
+            or sha256(path.parent / "sparse_masks.json") != sequence["sparse_manifest_sha256"]
+        ):
+            raise ValueError(f"Propagation settings or sparse prompts changed: {path}")
         current_sequence = config.dataset.load_sequence(sequence["name"])
         identities = [
             (frame.id, str(frame.image_path.resolve()), frame.timestamp, str(alpha.resolve()))
@@ -207,7 +217,7 @@ def _subprocess(command: list[str], log: Path) -> None:
     environment = dict(os.environ)
     source = str(Path(__file__).resolve().parents[2])
     environment["PYTHONPATH"] = source + os.pathsep + environment.get("PYTHONPATH", "")
-    with log.open("w") as stream:
+    with log.open("a") as stream:
         completed = subprocess.run(
             command, env=environment, stdout=stream, stderr=subprocess.STDOUT
         )
@@ -215,12 +225,12 @@ def _subprocess(command: list[str], log: Path) -> None:
         raise RuntimeError(f"Stage failed (exit {completed.returncode}); see {log}")
 
 
-def propagate(config: MattingExperimentConfig) -> None:
+def propagate(config: MattingExperimentConfig, *, resume=False) -> None:
     manifest = load_prepared(config)
     for sequence in manifest["sequences"]:
         path = Path(sequence["propagation_config"])
         output = path.parent / "propagation"
-        if output.exists():
+        if output.exists() and not resume:
             saved = json.loads((output / "run.json").read_text())
             if saved["status"] != "completed" or saved["config"] != json.loads(path.read_text()):
                 raise ValueError(f"Existing propagation incomplete or settings changed: {output}")
@@ -228,27 +238,36 @@ def propagate(config: MattingExperimentConfig) -> None:
             continue
         print(f"Propagating masks: {sequence['name']}", flush=True)
         _subprocess(
-            [sys.executable, "-m", "ego_exo_matting", "--config", str(path)],
+            [
+                sys.executable,
+                "-m",
+                "ego_exo_matting",
+                *(["--resume"] if resume else []),
+                "--config",
+                str(path),
+            ],
             path.parent / "propagation.log",
         )
 
 
 def _propagated_masks(sequence: dict) -> dict[int, str]:
     root = Path(sequence["propagation_config"]).parent / "propagation"
-    run = json.loads((root / "run.json").read_text())
-    if run["status"] != "completed":
-        raise ValueError(f"Incomplete propagation: {root}")
+    run, frames = load_saved_mask_frames(root)
+    if run["data"]["sequence"] != sequence["name"] or run["data"]["anchors"] != sequence["anchors"]:
+        raise ValueError(f"Propagation sequence or anchors changed: {root}")
     masks = {}
-    for start, end in zip(sequence["anchors"], sequence["anchors"][1:]):
-        for index in range(start, end + 1):
-            path = root / f"interval_{start:06d}_{end:06d}" / "masks" / f"{index - start:06d}.png"
-            if not path.is_file():
-                raise FileNotFoundError(path)
-            masks[index] = str(path)
+    for frame in frames:
+        index = frame["index"]
+        source = sequence["frames"][index]
+        if (source["id"], source["timestamp"]) != (frame["id"], frame["timestamp"]):
+            raise ValueError(f"Propagation frame identity changed: {root}")
+        masks[index] = str(frame["mask"])
+    if list(masks) != sequence["covered_indices"]:
+        raise ValueError(f"Propagation coverage changed: {root}")
     return masks
 
 
-def predict(config: MattingExperimentConfig) -> None:
+def predict(config: MattingExperimentConfig, *, resume=False) -> None:
     manifest = load_prepared(config)
     requests = config.output_dir / "requests"
     requests.mkdir(exist_ok=True)
@@ -298,14 +317,22 @@ def predict(config: MattingExperimentConfig) -> None:
                 f"Model request or inputs changed: {path}; use a new output directory."
             )
         write_json(path, request)
-        if target.exists():
+        if (target / "job.json").exists():
             job = json.loads((target / "job.json").read_text())
-            if job["status"] != "completed" or job["request_sha256"] != sha256(path):
-                raise ValueError(f"Incomplete/incompatible model output: {target}")
-            print(f"Reusing mattes: {model['id']}", flush=True)
-            continue
+            if job["status"] == "completed":
+                prediction_root(config.output_dir, model, manifest)
+                print(f"Reusing mattes: {model['id']}", flush=True)
+                continue
+            if not resume:
+                raise ValueError(f"Incomplete model output: {target}")
         print(f"Predicting mattes: {model['id']}", flush=True)
         _subprocess(
-            [model["python"], "-m", "ego_exo_matting.matting.worker", str(path)],
+            [
+                model["python"],
+                "-m",
+                "ego_exo_matting.matting.worker",
+                *(["--resume"] if resume else []),
+                str(path),
+            ],
             requests / f"{model['id']}.log",
         )

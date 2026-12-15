@@ -6,6 +6,8 @@ import numpy as np
 
 from .base import AnnotatedSequence, Frame, Video
 
+DAVIS_VOID_LABEL = 255
+
 
 class DAVISDataset:
     def __init__(self, root: Path, *, split: str, resolution: str, fps: float):
@@ -48,4 +50,4 @@ class DAVISDataset:
         annotations = {
             index: annotation_dir / f"{frame.id}.png" for index, frame in enumerate(frames)
         }
-        return AnnotatedSequence(Video(name, frames), annotations, void_label=255)
+        return AnnotatedSequence(Video(name, frames), annotations, void_label=DAVIS_VOID_LABEL)

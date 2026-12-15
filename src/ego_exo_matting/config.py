@@ -9,6 +9,7 @@ from urllib.parse import quote
 from .artifacts import ArtifactConfig
 from .datasets import AnnotatedSequence, DAVISDataset, ManifestDataset, VideoDataset
 from .interpolation import InterpolationConfig
+from .models.factory import AdapterConfig, parse_model
 from .models.sam2 import SAM2Config
 
 
@@ -21,7 +22,7 @@ class ExperimentConfig:
     object_id: int | tuple[int, ...] | Literal["all"]
     anchors: tuple[int, ...] | None
     anchor_stride: int | None
-    model: SAM2Config
+    model: SAM2Config | AdapterConfig
     interpolation: InterpolationConfig
     evaluate: bool
     seed: int
@@ -96,7 +97,10 @@ class ExperimentConfig:
 
 def load_config(path: Path) -> ExperimentConfig:
     path = path.resolve()
-    raw = json.loads(path.read_text())
+    return parse_config(path, json.loads(path.read_text()))
+
+
+def parse_config(path: Path, raw: dict) -> ExperimentConfig:
     required = {
         "dataset",
         "sequence",
@@ -159,7 +163,7 @@ def load_config(path: Path) -> ExperimentConfig:
         else object_selection,
         anchors=tuple(raw["anchors"]) if "anchors" in raw else None,
         anchor_stride=stride,
-        model=SAM2Config(**model_data),
+        model=parse_model(model_data),
         interpolation=InterpolationConfig(**raw["interpolation"]),
         evaluate=raw["evaluate"],
         seed=raw["seed"],

@@ -15,6 +15,13 @@ additive decomposition of total error.
 
 ## Run
 
+For new experiments, follow the [common CLI guide](experiments.md). Use
+`eem run configs/experiments/videomatte.yaml --resume` after installing the
+model and weights. Render the saved predictions with
+`eem render outputs/videomatte_matting/paired_tiny`.
+
+The following commands and output paths describe the original JSON runner.
+
 From the project directory, with the existing `.venv` and propagation checkpoint:
 
 ```bash
@@ -23,7 +30,7 @@ From the project directory, with the existing `.venv` and propagation checkpoint
 .venv/bin/python matting_experiment.py --config configs/videomatte_matting.json
 ```
 
-The example selects `videomatte_motion/0000`. Set `sequence` to a name, an array
+The example selects all sequences. Set `sequence` to a name, an array
 of names, or `"all"` to run every sequence in the configured partitions. Static
 and moving backgrounds retain separate names such as `videomatte_static/0000`.
 This is evaluation only; the pipeline does not train a model or invent a split.
@@ -45,7 +52,7 @@ for an existing selection, use a fresh output root.
 
 ## Watch the results
 
-The example config enables video export after scoring:
+The example disables automatic video export. To enable it after scoring, set
 
 ```json
 "video": {"enabled": true, "encoder_preset": "veryfast"}

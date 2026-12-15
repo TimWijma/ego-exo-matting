@@ -10,7 +10,7 @@ import numpy as np
 from ego_exo_matting.artifacts import ArtifactConfig
 from ego_exo_matting.datasets.alpha import AlphaDataset, AlphaManifestDataset, VideoMatteDataset
 from ego_exo_matting.interpolation import InterpolationConfig
-from ego_exo_matting.models.sam2 import SAM2Config
+from ego_exo_matting.models.factory import parse_model
 
 from .metrics import MattingMetricConfig
 from .video import VideoExportConfig
@@ -24,7 +24,7 @@ class MattingExperimentConfig:
     sequences: tuple[str, ...]
     binary_threshold: float
     anchor_fps: float
-    propagation_config: Path
+    propagation_config: Path | dict
     models: tuple[dict, ...]
     metrics: MattingMetricConfig
     seed: int
@@ -32,17 +32,22 @@ class MattingExperimentConfig:
     video: VideoExportConfig = VideoExportConfig()
 
 
-def load_propagation_settings(path: Path) -> dict:
-    raw = json.loads(path.read_text())
+def load_propagation_settings(path: Path | dict) -> dict:
+    raw = path if isinstance(path, dict) else json.loads(path.read_text())
     if set(raw) != {"model", "interpolation", "artifacts"}:
         raise ValueError("Propagation template requires only model/interpolation/artifacts.")
     model = dict(raw["model"])
-    model["checkpoint"] = (path.parent / model["checkpoint"]).resolve()
+    checkpoint = Path(model["checkpoint"])
+    if isinstance(path, dict) and not checkpoint.is_absolute():
+        raise ValueError("Inline propagation settings require a resolved checkpoint path.")
+    model["checkpoint"] = (
+        checkpoint if isinstance(path, dict) else (path.parent / checkpoint).resolve()
+    )
     interpolation = InterpolationConfig(**raw["interpolation"])
     if interpolation.acceptance_threshold is not None:
         raise ValueError("This paired protocol requires acceptance_threshold=null (no filtering).")
     return {
-        "model": asdict(SAM2Config(**model)),
+        "model": asdict(parse_model(model)),
         "interpolation": asdict(interpolation),
         "artifacts": asdict(ArtifactConfig(**raw["artifacts"])),
     }
@@ -50,7 +55,10 @@ def load_propagation_settings(path: Path) -> dict:
 
 def load_config(path: Path) -> MattingExperimentConfig:
     path = path.resolve()
-    raw = json.loads(path.read_text())
+    return parse_config(path, json.loads(path.read_text()))
+
+
+def parse_config(path: Path, raw: dict) -> MattingExperimentConfig:
     required = {
         "dataset",
         "sequence",
@@ -103,7 +111,9 @@ def load_config(path: Path) -> MattingExperimentConfig:
         raise ValueError("anchor_fps must be finite and positive.")
     if type(raw["seed"]) is not int or raw["seed"] < 0:
         raise ValueError("seed must be a nonnegative integer.")
-    propagation_path = (path.parent / raw["propagation_config"]).resolve()
+    propagation_path = raw["propagation_config"]
+    if not isinstance(propagation_path, dict):
+        propagation_path = (path.parent / propagation_path).resolve()
     load_propagation_settings(propagation_path)
     models = []
     for model in raw["models"]:

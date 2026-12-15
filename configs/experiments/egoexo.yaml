@@ -1,0 +1,13 @@
+name: egoexo_propagation
+run_id: basketball
+type: egoexo
+settings:
+  dataset: {include: ../datasets/egoexo.yaml}
+  selection:
+    strategy: explicit
+    takes: [uniandes_basketball_004_17]
+  frames: [30, 60, 90, 120]
+  model: {include: ../models/sam2_large.yaml}
+  interpolation: {include: ../methods/bidirectional.yaml}
+  artifacts: {logit_storage: none}
+  seed: 0

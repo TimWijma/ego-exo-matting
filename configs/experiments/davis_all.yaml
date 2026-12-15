@@ -1,0 +1,15 @@
+name: davis_propagation
+run_id: val_large
+type: propagation
+settings:
+  dataset:
+    include: ../datasets/davis.yaml
+    split: val
+  sequence: all
+  object_id: all
+  anchor_stride: 24
+  model: {include: ../models/sam2_large.yaml}
+  interpolation: {include: ../methods/bidirectional.yaml}
+  evaluate: true
+  artifacts: {logit_storage: uncompressed}
+  seed: 0

@@ -9,3 +9,6 @@ checkpoints/
 outputs/
 third_party/
 .remote-video-preview-cache/
+tmp/
+generated/
+eem-*.log

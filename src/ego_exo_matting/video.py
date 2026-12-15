@@ -1,6 +1,5 @@
 """Render saved predictions without rerunning inference or modifying source data."""
 
-import json
 import shutil
 import subprocess
 from contextlib import ExitStack
@@ -12,7 +11,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from .artifacts import write_json
+from .artifacts import load_saved_mask_frames, write_json
 from .datasets import AnnotatedSequence
 
 
@@ -23,7 +22,7 @@ def check_ffmpeg() -> str:
     return executable
 
 
-class _VideoWriter:
+class VideoWriter:
     """Stream RGB to H.264, surfacing encoder errors without a codec fallback."""
 
     def __init__(self, path: Path, *, shape: tuple[int, int], fps: float, preset: str):
@@ -74,7 +73,7 @@ class _VideoWriter:
             self.log.close()
             raise
 
-    def __enter__(self) -> "_VideoWriter":
+    def __enter__(self) -> "VideoWriter":
         return self
 
     def write(self, rgb: np.ndarray) -> None:
@@ -101,67 +100,41 @@ class _VideoWriter:
         return False
 
 
-def load_saved_mask_frames(
-    run_dir: Path, *, sequence: AnnotatedSequence | None = None
-) -> tuple[dict, list[dict]]:
-    """Resolve mask paths in source order, including each shared anchor once."""
-    run = json.loads((run_dir / "run.json").read_text())
-    summary = json.loads((run_dir / "summary.json").read_text())
-    if run["status"] != "completed":
-        raise ValueError("Only completed runs can be rendered.")
-    if sequence is None:
-        source_frames = run["frame_manifest"]
-    else:
-        if run["data"]["sequence"] != sequence.video.name:
-            raise ValueError("The supplied sequence differs from the saved run.")
-        source_frames = [
-            {"id": frame.id, "timestamp": frame.timestamp} for frame in sequence.video.frames
-        ]
-    anchors = set(run["data"]["anchors"])
-    frames = {}
-    previous_end = None
-    for interval in summary["intervals"]:
-        start, end = interval["start"], interval["end"]
-        if not 0 <= start < end < len(source_frames):
-            raise ValueError("Saved interval indices are outside the supplied video.")
-        if previous_end is not None and start != previous_end:
-            raise ValueError("Video export requires consecutive intervals sharing an anchor.")
-        directory = run_dir / f"interval_{start:06d}_{end:06d}"
-        saved = json.loads((directory / "interval.json").read_text())["frames"]
-        if len(saved) != end - start + 1:
-            raise ValueError("Saved interval frame count does not match its indices.")
-        for offset, index in enumerate(range(start, end + 1)):
-            source = source_frames[index]
-            if saved[offset]["id"] != source["id"] or not np.isclose(
-                saved[offset]["timestamp"], source["timestamp"]
-            ):
-                raise ValueError(f"Saved frame identity/time does not match source frame {index}.")
-            mask_path = directory / "masks" / f"{offset:06d}.png"
-            if not mask_path.is_file():
-                raise FileNotFoundError(mask_path)
-            if index in frames:
-                with Image.open(frames[index]["mask"]) as left, Image.open(mask_path) as right:
-                    if not np.array_equal(np.asarray(left), np.asarray(right)):
-                        raise ValueError("The shared anchor has inconsistent exported masks.")
-                continue  # Render a shared anchor exactly once.
-            frames[index] = {
-                "index": index,
-                "id": source["id"],
-                "timestamp": source["timestamp"],
-                "mask": mask_path,
-                "anchor": index in anchors,
-                "accepted": interval["accepted"],
-            }
-        previous_end = end
-    if not frames:
-        raise ValueError("The saved run contains no frames to render.")
-    return run, list(frames.values())
+def overlay(rgb: np.ndarray, mask: np.ndarray, opacity: float) -> np.ndarray:
+    result = rgb.copy()
+    result[mask] = ((1 - opacity) * rgb[mask] + opacity * np.array([255, 40, 40])).astype(np.uint8)
+    return result
 
 
-def _overlay(rgb: np.ndarray, mask: np.ndarray, opacity: float) -> np.ndarray:
-    overlay = rgb.copy()
-    overlay[mask] = ((1 - opacity) * rgb[mask] + opacity * np.array([255, 40, 40])).astype(np.uint8)
-    return overlay
+def checkerboard(shape: tuple[int, int]) -> np.ndarray:
+    y, x = np.indices(shape)
+    gray = np.where((x // 16 + y // 16) % 2, 192, 128).astype(np.uint8)
+    return np.repeat(gray[..., None], 3, axis=2)
+
+
+def composite(rgb: np.ndarray, alpha: np.ndarray, background: np.ndarray) -> np.ndarray:
+    return np.rint(rgb * alpha[..., None] + background * (1 - alpha[..., None])).astype(np.uint8)
+
+
+def titled_panels(panels: list[np.ndarray], titles: list[str], caption: str) -> np.ndarray:
+    height, width = panels[0].shape[:2]
+    header = 52
+    result = np.zeros((height + header, width * len(panels), 3), np.uint8)
+    result[header:] = np.concatenate(panels, axis=1)
+    scale = min(0.55, width / 500)
+    for column, title in enumerate(titles):
+        for line, text in enumerate((title, caption)):
+            cv2.putText(
+                result,
+                text,
+                (column * width + 5, 20 + line * 23),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                scale,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+    return result
 
 
 def export_comparison_videos(
@@ -212,7 +185,7 @@ def export_comparison_videos(
     with ExitStack() as stack:
         writers = {
             kind: stack.enter_context(
-                _VideoWriter(
+                VideoWriter(
                     path,
                     shape=(height + header, width * 3) if kind == "comparison" else (height, width),
                     fps=fps,
@@ -231,11 +204,11 @@ def export_comparison_videos(
                 raise ValueError(f"Image/mask resolution mismatch at frame {index}.")
             if not np.isin(labels, [0, 255]).all():
                 raise ValueError(f"Expected a binary 0/255 exported mask at frame {index}.")
-            prediction = _overlay(rgb, labels > 0, overlay_opacity)
+            prediction = overlay(rgb, labels > 0, overlay_opacity)
             has_ground_truth = index in sequence.annotation_paths
             if has_ground_truth:
                 reference = sequence.load_mask(index, object_id)
-                ground_truth = _overlay(rgb, reference.foreground, overlay_opacity)
+                ground_truth = overlay(rgb, reference.foreground, overlay_opacity)
                 ground_truth[reference.void] = 128
             else:
                 ground_truth = rgb.copy()
@@ -280,3 +253,8 @@ def export_comparison_videos(
         },
     )
     return paths
+
+
+# Original standalone preview scripts import these names.
+_VideoWriter = VideoWriter
+_overlay = overlay

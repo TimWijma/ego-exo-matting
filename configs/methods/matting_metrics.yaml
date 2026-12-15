@@ -1,0 +1,8 @@
+sad_scale: 0.001
+mse_scale: 1.0
+grad_scale: 0.001
+conn_scale: 0.001
+gradient_sigma: 1.4
+gradient_epsilon: 0.01
+connectivity_step: 0.1
+connectivity_phi_threshold: 0.15

@@ -1,0 +1,6 @@
+logit_threshold: 0.0
+allow_empty_anchors: true
+anchor_void_policy: background
+reconstruct: true
+acceptance_threshold: null
+boundary_tolerance: 0.008

@@ -1,0 +1,4 @@
+type: videomatte
+root: ${datasets}/videomatte_512x288
+partitions: [videomatte_static, videomatte_motion]
+fps: 30.0

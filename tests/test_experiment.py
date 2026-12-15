@@ -150,3 +150,121 @@ def test_rejected_intervals_remain_auditable_and_have_zero_coverage(config_path,
     assert summary["coverage"] == 0
     assert summary["metrics"]["fused"]["retained_frames"] is None
     assert (output / "interval_000000_000003/masks/000001.png").is_file()
+
+
+def test_common_cli_resumes_only_committed_intervals(config_path, monkeypatch, capsys):
+    pytest.importorskip("torch")
+    from ego_exo_matting.commands import main
+
+    base = config_path.parent
+    raw = json.loads(config_path.read_text())
+    raw.pop("output_dir")
+    raw["artifacts"] = {"logit_storage": "none"}
+    raw["model"]["checkpoint"] = "${checkpoints}/checkpoint.pt"
+    spec = {"name": "example", "type": "propagation", "run_id": "test", "settings": raw}
+    path = base / "config.yaml"
+    path.write_text(json.dumps(spec))
+    env = base / "cluster.yaml"
+    env.write_text("outputs: ${OUT}\nscratch: work\ncheckpoints: .\n")
+    root = base / "out/example/test"
+    args = [str(path), "--env", str(env)]
+    monkeypatch.setenv("OUT", str(base / "out"))
+    main(["validate", *args])
+    assert not root.exists()
+    assert not (base / "work").exists()
+
+    class Interrupted(CopyMaskModel):
+        @contextmanager
+        def open(self, video):
+            if video.frames[0].id == "camera/3":
+                raise RuntimeError("interrupted")
+            yield self
+
+    monkeypatch.setattr("ego_exo_matting.models.sam2.SAM2Propagator", Interrupted)
+    monkeypatch.setattr("ego_exo_matting.experiment.environment_info", lambda: {})
+    with pytest.raises(RuntimeError, match="interrupted"):
+        main(["run", *args])
+    first = root / "predictions/interval_000000_000003"
+    assert (first / "checkpoint.json").is_file()
+    assert not (first / "logits.npz").exists()
+    capsys.readouterr()
+    main(["status", str(root)])
+    state = json.loads(capsys.readouterr().out)
+    assert state["status"] == "failed"
+    assert state["propagation"][0]["committed"] == 1
+    monkeypatch.setattr("ego_exo_matting.models.sam2.SAM2Propagator", CopyMaskModel)
+    main(["run", *args, "--resume"])
+    assert len(CopyMaskModel.calls) == 4
+    assert (root / "logs/run.log").read_text().count("Run directory") == 2
+    assert json.loads((root / "run.json").read_text())["status"] == "completed"
+    main(["evaluate", str(root), "--acceptance-threshold", "0.5"])
+    assert (root / "evaluation/threshold_0.5.json").exists()
+    main(["run", *args, "--run-id", "uninterrupted"])
+    for filename in ("summary.json", "frame_scores.csv"):
+        saved = root / "predictions" / filename
+        assert (
+            saved.read_bytes()
+            == (root.parent / "uninterrupted/predictions" / filename).read_bytes()
+        )
+    with pytest.raises(FileExistsError):
+        main(["run", *args])
+    raw["seed"] += 1
+    path.write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match="configuration changed"):
+        main(["run", *args, "--resume"])
+    raw["seed"] -= 1
+    path.write_text(json.dumps(spec))
+    (first / "masks/000001.png").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="Changed interval"):
+        main(["run", *args, "--resume"])
+
+
+def test_common_render_reads_saved_run_only(config_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    pytest.importorskip("torch")
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("Video integration check requires FFmpeg")
+    from ego_exo_matting.commands import main
+
+    raw = json.loads(config_path.read_text())
+    raw.pop("output_dir")
+    spec = {"name": "example", "type": "propagation", "run_id": "test", "settings": raw}
+    config_path.write_text(json.dumps(spec))
+    env = config_path.parent / "local.yaml"
+    env.write_text("outputs: out\nscratch: tmp\n")
+    root = config_path.parent / "out/example/test"
+    monkeypatch.setattr("ego_exo_matting.models.sam2.SAM2Propagator", CopyMaskModel)
+    monkeypatch.setattr("ego_exo_matting.experiment.environment_info", lambda: {})
+    main(["run", str(config_path), "--env", str(env)])
+    config_path.unlink()
+    (config_path.parent / "checkpoint.pt").unlink()
+    args = ["render", str(root), "--sequence", "synthetic", "--panels", "rgb", "gt_mask", "mask"]
+    main(args)
+    mp4 = next(root.glob("visualizations/**/*.mp4"))
+    info = json.loads(mp4.with_suffix(".json").read_text())
+    assert [f["id"] for f in info["frames"]] == [f"camera/{i}" for i in range(7)]
+    assert (
+        int(
+            subprocess.check_output(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=nb_frames",
+                    "-of",
+                    "csv=p=0",
+                    str(mp4),
+                ]
+            )
+        )
+        == 7
+    )
+    with pytest.raises(FileExistsError):
+        main(args)
+    with pytest.raises(ValueError, match="No matching"):
+        main(["render", str(root), "--object", "7"])
