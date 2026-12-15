@@ -1,13 +1,13 @@
 name: egoexo_propagation
-run_id: basketball3
+run_id: egoexo_fair_bike_02_11-compressed
 type: egoexo
 settings:
   dataset: {include: ../datasets/egoexo.yaml}
   selection:
     strategy: explicit
-    takes: [uniandes_basketball_004_17]
-  frames: [30, 120]
+    takes: [fair_bike_02_11]
+  frames: [90, 210]
   model: {include: ../models/sam2_large.yaml}
   interpolation: {include: ../methods/bidirectional.yaml}
-  artifacts: {logit_storage: none}
+  artifacts: {logit_storage: compressed}
   seed: 0

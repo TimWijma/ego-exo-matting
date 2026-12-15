@@ -8,6 +8,12 @@ from pathlib import Path
 from .artifacts import write_csv, write_json
 
 METHODS = ("forward", "backward", "fused")
+STRATEGY_METHODS = {
+    "fused": METHODS,
+    "forward": ("forward", "fused"),
+    "backward": ("backward", "fused"),
+    "skipped": (),
+}
 
 
 def _read(path: Path) -> dict:
@@ -56,14 +62,27 @@ def _load_object(directory: Path, expected: tuple[str, int] | None, retained_onl
         raise ValueError(f"Coverage differs from the saved frame counts: {directory}.")
     if set(summary["metrics"] or {}) != set(METHODS):
         raise ValueError(f"Missing forward/backward/fused metrics: {directory}.")
-    selected_count = retained if retained_only else total
     selection = "retained_frames" if retained_only else "all_frames"
     metrics = {}
+    counts = {}
     for method in METHODS:
-        score = summary["metrics"][method][selection]
-        if selected_count == 0:
+        saved = summary["metrics"][method]
+        # Older runs executed all three methods on every intermediate frame.
+        available = saved.get("all_count", total)
+        kept = saved.get("retained_count", retained)
+        if (
+            type(available) is not int
+            or type(kept) is not int
+            or not 0 <= kept <= available <= total
+            or kept > retained
+            or (method == "fused" and kept != retained)
+        ):
+            raise ValueError(f"Invalid frame counts for {method}: {directory}.")
+        counts[method] = kept if retained_only else available
+        score = saved[selection]
+        if counts[method] == 0:
             if score is not None:
-                raise ValueError(f"Scores exist for zero retained frames: {directory}.")
+                raise ValueError(f"Scores exist for zero {method} frames: {directory}.")
         else:
             _validate_score(score, f"{directory}, {method}")
         metrics[method] = score
@@ -72,7 +91,8 @@ def _load_object(directory: Path, expected: tuple[str, int] | None, retained_onl
         "object_id": identity[1],
         "all_frames": total,
         "retained_frames": retained,
-        "scored_frames": selected_count,
+        "scored_frames": counts["fused"],
+        "method_frames": counts,
         "coverage": retained / total,
         "metrics": metrics,
         "run_dir": str(directory),
@@ -115,20 +135,26 @@ def _refilter_object(item: dict, threshold: float) -> dict:
         previous_end = end
         path = directory / f"interval_{start:06d}_{end:06d}" / "interval.json"
         details = _read(path)
+        strategy = details.get("strategy", "fused")
+        if strategy not in STRATEGY_METHODS or strategy != interval.get("strategy", "fused"):
+            raise ValueError(f"Inconsistent propagation strategy: {path}.")
         reconstruction = details["reconstruction"]
-        if reconstruction is None:
-            raise ValueError(f"Reconstruction scores were not saved: {path}.")
-        scores = {
-            side: _validate_score(reconstruction[side], str(path))
-            for side in ("left", "right", "mean")
-        }
-        for key in ("j", "f", "jf"):
-            if not math.isclose(
-                scores["mean"][key],
-                (scores["left"][key] + scores["right"][key]) / 2,
-                abs_tol=1e-12,
-            ):
-                raise ValueError(f"Reconstruction mean differs from its endpoints: {path}.")
+        jf = None
+        if strategy != "skipped":
+            if reconstruction is None:
+                raise ValueError(f"Reconstruction scores were not saved: {path}.")
+            scores = {
+                side: _validate_score(reconstruction[side], str(path))
+                for side in ("left", "right", "mean")
+            }
+            for key in ("j", "f", "jf"):
+                if not math.isclose(
+                    scores["mean"][key],
+                    (scores["left"][key] + scores["right"][key]) / 2,
+                    abs_tol=1e-12,
+                ):
+                    raise ValueError(f"Reconstruction mean differs from its endpoints: {path}.")
+            jf = scores["mean"]["jf"]
         if len(details["frames"]) != end - start + 1:
             raise ValueError(f"Interval frame count differs from its bounds: {path}.")
         intervals[start, end] = {
@@ -137,9 +163,10 @@ def _refilter_object(item: dict, threshold: float) -> dict:
             "start": start,
             "end": end,
             "intermediate_frames": end - start - 1,
-            "reconstruction_jf": scores["mean"]["jf"],
+            "strategy": strategy,
+            "reconstruction_jf": jf,
             "acceptance_threshold": threshold,
-            "accepted": scores["mean"]["jf"] > threshold,
+            "accepted": jf is not None and jf > threshold,
             "frame_ids": [frame["id"] for frame in details["frames"]],
         }
     if (
@@ -165,7 +192,7 @@ def _refilter_object(item: dict, threshold: float) -> dict:
                 or int(row["object_id"]) != item["object_id"]
                 or interval is None
                 or not start < index < end
-                or method not in METHODS
+                or method not in STRATEGY_METHODS[interval["strategy"]]
                 or key in seen
                 or row["frame_id"] != interval["frame_ids"][index - start]
             ):
@@ -177,9 +204,16 @@ def _refilter_object(item: dict, threshold: float) -> dict:
             all_scores[method].append(score)
             if interval["accepted"]:
                 kept_scores[method].append(score)
-    if len(seen) != item["all_frames"] * len(METHODS):
-        raise ValueError(f"Missing intermediate-frame scores: {csv_path}.")
     for method in METHODS:
+        expected = sum(
+            interval["intermediate_frames"]
+            for interval in intervals.values()
+            if method in STRATEGY_METHODS[interval["strategy"]]
+        )
+        if len(all_scores[method]) != expected or expected != item["method_frames"][method]:
+            raise ValueError(f"Missing or inconsistent {method} frame scores: {csv_path}.")
+        if expected == 0:
+            continue
         recalculated = _mean_scores(all_scores[method])
         if any(
             not math.isclose(recalculated[key], item["metrics"][method][key], abs_tol=1e-12)
@@ -193,6 +227,7 @@ def _refilter_object(item: dict, threshold: float) -> dict:
         **item,
         "retained_frames": retained,
         "scored_frames": retained,
+        "method_frames": {method: len(kept_scores[method]) for method in METHODS},
         "coverage": retained / item["all_frames"],
         "metrics": {method: _mean_scores(kept_scores[method]) for method in METHODS},
         "intervals": [
@@ -203,11 +238,11 @@ def _refilter_object(item: dict, threshold: float) -> dict:
 
 
 def _average(objects: list[dict], *, weight_frames: bool) -> dict:
-    scored = [item for item in objects if item["scored_frames"] > 0]
-    weights = [item["scored_frames"] if weight_frames else 1 for item in scored]
-    denominator = sum(weights)
     result = {}
     for method in METHODS:
+        scored = [item for item in objects if item["method_frames"][method] > 0]
+        weights = [item["method_frames"][method] if weight_frames else 1 for item in scored]
+        denominator = sum(weights)
         if not denominator:
             result[method] = None
             continue
@@ -267,11 +302,15 @@ def evaluate_scores(
         "all_object_frames": total,
         "retained_object_frames": retained,
         "scored_object_frames": sum(item["scored_frames"] for item in objects),
+        "method_frames": {
+            method: sum(item["method_frames"][method] for item in objects) for method in METHODS
+        },
         "coverage": retained / total,
         "aggregation": {
             "object_mean": "equal weight per video/object pair with scored frames",
             "frame_mean": "equal weight per scored object/frame observation",
-            "excluded_frames": "manual anchors and uncovered source frames",
+            "excluded_frames": "manual anchors, uncovered source frames and unexecuted passes",
+            "fused": "final mask from the available direction(s)",
         },
         "scores": {
             "object_mean": _average(objects, weight_frames=False),
@@ -313,7 +352,7 @@ def save_score_report(output: Path, name: str, report: dict) -> None:
                     **score,
                     "all_frames": item["all_frames"],
                     "retained_frames": item["retained_frames"],
-                    "scored_frames": item["scored_frames"],
+                    "scored_frames": item["method_frames"][method],
                     "coverage": item["coverage"],
                     "run_dir": item["run_dir"],
                 }

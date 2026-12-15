@@ -101,6 +101,7 @@ def commit_interval(root, video, result, config, rows, timing):
                 "sequence": config.sequence,
                 "object_id": config.object_id,
                 "accepted": result.accepted,
+                "strategy": result.strategy,
                 "rows": rows,
                 "files": directory_hashes(staged),
             },

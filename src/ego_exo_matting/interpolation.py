@@ -1,4 +1,4 @@
-"""VISOR-inspired bidirectional logit fusion and midpoint reconstruction with any backend."""
+"""Visibility-aware propagation, timestamp-weighted fusion and midpoint reconstruction."""
 
 from dataclasses import dataclass
 
@@ -57,12 +57,18 @@ class Reconstruction:
 
 @dataclass(frozen=True)
 class InterpolationResult:
-    forward_logits: NDArray[np.float32]
-    backward_logits: NDArray[np.float32]
-    fused_logits: NDArray[np.float32]
+    forward_logits: NDArray[np.float32] | None
+    backward_logits: NDArray[np.float32] | None
+    fused_logits: NDArray[np.float32] | None
     masks: NDArray[np.bool_]
     reconstruction: Reconstruction | None
     accepted: bool | None  # None means filtering was not configured.
+
+    @property
+    def strategy(self) -> str:
+        if self.forward_logits is None:
+            return "skipped" if self.backward_logits is None else "backward"
+        return "forward" if self.backward_logits is None else "fused"
 
 
 def _stack_logits(
@@ -87,7 +93,8 @@ def interpolate_interval(
 ) -> InterpolationResult:
     """Only RGB and the two anchor masks enter inference; withheld labels are unavailable.
 
-    Fusion uses actual timestamps. The midpoint is the lower central frame by index.
+    Only visible anchors seed tracking. Two visible anchors use timestamp weighting.
+    The midpoint is the lower central frame by index.
     Endpoint foreground is preserved, with void pixels set to background only
     under the configured prompting policy. Void remains excluded from scoring.
     """
@@ -105,26 +112,58 @@ def interpolate_interval(
             raise ValueError("Void pixels in anchors require an explicit prompting policy.")
         foreground = anchor.foreground & ~anchor.void
         if not foreground.any() and not config.allow_empty_anchors:
-            raise ValueError("Empty anchors require allow_empty_anchors=true to propagate them.")
+            raise ValueError("Empty anchors require allow_empty_anchors=true.")
         seeds.append(foreground)
     left_seed, right_seed = seeds
 
+    # Original always-bidirectional block for reproducing earlier visualizations.
+    # To restore it, replace the visibility-aware block through fusion below.
+    # with model.open(video) as session:
+    #     forward = _stack_logits(
+    #         session.propagate(start=0, end=count - 1, mask=left_seed.copy()),
+    #         range(count),
+    #         shape,
+    #     )
+    #     backward = _stack_logits(
+    #         session.propagate(start=count - 1, end=0, mask=right_seed.copy()),
+    #         range(count),
+    #         shape,
+    #     )
+    #     timestamps = np.asarray([frame.timestamp for frame in video.frames], dtype=np.float64)
+    #     backward_weight = (
+    #         (timestamps - timestamps[0]) / (timestamps[-1] - timestamps[0])
+    #     ).astype(np.float32)[:, None, None]
+    #     fused = ((1 - backward_weight) * forward + backward_weight * backward).astype(np.float32)
+
+    left_visible, right_visible = left_seed.any(), right_seed.any()
+    if not left_visible and not right_visible:
+        masks = np.zeros((count, *shape), dtype=bool)
+        accepted = None if config.acceptance_threshold is None else False
+        return InterpolationResult(None, None, None, masks, None, accepted)
+
     with model.open(video) as session:
-        forward = _stack_logits(
-            session.propagate(start=0, end=count - 1, mask=left_seed.copy()),
-            range(count),
-            shape,
-        )
-        backward = _stack_logits(
-            session.propagate(start=count - 1, end=0, mask=right_seed.copy()),
-            range(count),
-            shape,
-        )
-        timestamps = np.asarray([frame.timestamp for frame in video.frames], dtype=np.float64)
-        backward_weight = ((timestamps - timestamps[0]) / (timestamps[-1] - timestamps[0])).astype(
-            np.float32
-        )[:, None, None]
-        fused = ((1 - backward_weight) * forward + backward_weight * backward).astype(np.float32)
+        forward = backward = None
+        if left_visible:
+            forward = _stack_logits(
+                session.propagate(start=0, end=count - 1, mask=left_seed.copy()),
+                range(count),
+                shape,
+            )
+        if right_visible:
+            backward = _stack_logits(
+                session.propagate(start=count - 1, end=0, mask=right_seed.copy()),
+                range(count),
+                shape,
+            )
+        if forward is not None and backward is not None:
+            timestamps = np.asarray([frame.timestamp for frame in video.frames], dtype=np.float64)
+            backward_weight = (
+                (timestamps - timestamps[0]) / (timestamps[-1] - timestamps[0])
+            ).astype(np.float32)[:, None, None]
+            fused = (1 - backward_weight) * forward + backward_weight * backward
+        else:
+            fused = forward if forward is not None else backward
+
         masks = fused > config.logit_threshold
         masks[0] = left_seed
         masks[-1] = right_seed

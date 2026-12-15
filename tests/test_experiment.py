@@ -8,6 +8,7 @@ import pytest
 from PIL import Image
 
 from ego_exo_matting.config import load_config
+from ego_exo_matting.evaluation import evaluate_scores
 from ego_exo_matting.experiment import prepare, run_experiment
 
 
@@ -128,6 +129,31 @@ def test_missing_evaluation_labels_fail_but_sparse_generation_is_allowed(config_
         prepare(config)
     _, anchors, _ = prepare(replace(config, evaluate=False))
     assert anchors == (0, 3, 6)
+
+
+def test_skipped_interval_requires_no_target_and_contributes_no_scores(config_path, monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.setattr("ego_exo_matting.experiment.build_model", CopyMaskModel)
+    monkeypatch.setattr("ego_exo_matting.experiment.environment_info", lambda: {})
+    for index in (0, 3):
+        Image.new("L", (16, 12), 0).save(config_path.parent / f"mask_{index}.png")
+    path = config_path.parent / "data.json"
+    data = json.loads(path.read_text())
+    del data["sequences"]["synthetic"]["frames"][1]["annotation"]
+    path.write_text(json.dumps(data))
+    config = load_config(config_path)
+    config = replace(config, interpolation=replace(config.interpolation, allow_empty_anchors=True))
+    output = run_experiment(config)
+    assert CopyMaskModel.calls == [(3, 0), (1, 0), (1, 3)]
+    report = evaluate_scores(output)
+    assert report["all_object_frames"] == 4
+    assert report["method_frames"] == {"forward": 0, "backward": 2, "fused": 2}
+    assert report["coverage"] == 0.5
+    assert report["scores"]["frame_mean"]["forward"] is None
+    assert report["scores"]["frame_mean"]["fused"]["jf"] == 1
+    filtered = evaluate_scores(output, acceptance_threshold=0.5)
+    assert filtered["method_frames"] == {"forward": 0, "backward": 0, "fused": 0}
+    assert filtered["objects"][0]["intervals"][0]["reconstruction_jf"] is None
 
 
 def test_stride_does_not_add_a_shorter_tail_anchor(config_path):

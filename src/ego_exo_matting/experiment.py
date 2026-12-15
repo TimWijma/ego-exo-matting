@@ -55,7 +55,7 @@ def _prepare_run(
             if not config.interpolation.allow_empty_anchors:
                 raise ValueError(
                     f"Sequence {config.sequence!r}, object {config.object_id}, anchor {index} "
-                    "is empty; set interpolation.allow_empty_anchors=true to propagate it."
+                    "is empty; set interpolation.allow_empty_anchors=true to allow it."
                 )
             empty_anchors.append(index)
     if len(empty_anchors) == len(anchors) and config.object_id not in sequence.object_ids():
@@ -63,9 +63,12 @@ def _prepare_run(
             f"Sequence {config.sequence!r} has no annotations for object ID {config.object_id}."
         )
     if config.evaluate:
+        empty = set(empty_anchors)
         missing = [
             index
-            for index in range(anchors[0], anchors[-1] + 1)
+            for start, end in zip(anchors, anchors[1:])
+            if start not in empty or end not in empty
+            for index in range(start + 1, end)
             if index not in sequence.annotation_paths
         ]
         if missing:
@@ -122,12 +125,15 @@ def _evaluate_interval(
     end: int,
     config: ExperimentConfig,
 ) -> list[dict]:
+    strategy = result.strategy
+    if strategy == "skipped":
+        return []
     rows = []
-    predictions = {
-        "forward": result.forward_logits > config.interpolation.logit_threshold,
-        "backward": result.backward_logits > config.interpolation.logit_threshold,
-        "fused": result.masks,
-    }
+    predictions = {}
+    if strategy == "fused":
+        predictions["forward"] = result.forward_logits > config.interpolation.logit_threshold
+        predictions["backward"] = result.backward_logits > config.interpolation.logit_threshold
+    predictions[strategy] = result.masks
     for local_index in range(1, end - start):
         global_index = start + local_index
         # Withheld masks are used for scoring only after propagation/reconstruction.
@@ -139,36 +145,39 @@ def _evaluate_interval(
                 reference,
                 boundary_tolerance=config.interpolation.boundary_tolerance,
             )
-            rows.append(
-                {
-                    "sequence": config.sequence,
-                    "object_id": config.object_id,
-                    "interval_start": start,
-                    "interval_end": end,
-                    "frame_index": global_index,
-                    "frame_id": sequence.video.frames[global_index].id,
-                    "method": method,
-                    "accepted": result.accepted,
-                    **score.to_dict(),
-                }
-            )
+            row = {
+                "sequence": config.sequence,
+                "object_id": config.object_id,
+                "interval_start": start,
+                "interval_end": end,
+                "frame_index": global_index,
+                "frame_id": sequence.video.frames[global_index].id,
+                "method": method,
+                "accepted": result.accepted,
+                **score.to_dict(),
+            }
+            rows.append(row)
+            # A single pass is also the final output. Reuse its score in that series.
+            if strategy != "fused":
+                rows.append({**row, "method": "fused"})
     return rows
 
 
 def _summarize(rows: list[dict]) -> dict:
+    def average(selected):
+        if not selected:
+            return None
+        return mean_score([MaskScore(row["j"], row["f"]) for row in selected]).to_dict()
+
     result = {}
     for method in ("forward", "backward", "fused"):
         method_rows = [row for row in rows if row["method"] == method]
         retained = [row for row in method_rows if row["accepted"] is not False]
         result[method] = {
-            "all_frames": mean_score(
-                [MaskScore(row["j"], row["f"]) for row in method_rows]
-            ).to_dict(),
-            "retained_frames": (
-                mean_score([MaskScore(row["j"], row["f"]) for row in retained]).to_dict()
-                if retained
-                else None
-            ),
+            "all_frames": average(method_rows),
+            "retained_frames": average(retained),
+            "all_count": len(method_rows),
+            "retained_count": len(retained),
         }
     return result
 
@@ -291,7 +300,7 @@ def _run_sequence(
     stage_started = perf_counter()
     metadata = {
         "status": "running",
-        "method": "VISOR-inspired bidirectional propagation with timestamp-weighted logit fusion",
+        "method": "Visibility-aware propagation with timestamp-weighted logit fusion",
         "backend": config.model.backend if isinstance(config.model, AdapterConfig) else "sam2",
         "config_path": str(config.source),
         "config": config.raw,
@@ -353,7 +362,9 @@ def _run_sequence(
             if start in restored:
                 cached = restored[start]
                 rows.extend(cached["rows"])
-                decisions.append({key: cached[key] for key in ("start", "end", "accepted")})
+                decisions.append(
+                    {key: cached[key] for key in ("start", "end", "accepted", "strategy")}
+                )
                 timings["intervals"].append({"start": start, "end": end, "reused": True})
                 print(f"Verified completed interval {start}..{end}", flush=True)
                 continue
@@ -387,18 +398,38 @@ def _run_sequence(
             commit_interval(config.output_dir, video, result, config, scores, interval_times)
             interval_times["artifacts_seconds"] = perf_counter() - stage_started
             rows.extend(scores)
-            decisions.append({"start": start, "end": end, "accepted": result.accepted})
+            decisions.append(
+                dict(start=start, end=end, accepted=result.accepted, strategy=result.strategy)
+            )
             timings["intervals"].append(interval_times)
             print(
                 f"  Saved: {interval_times['artifacts_seconds']:.2f}s; "
                 f"evaluation: {interval_times['evaluation_seconds']:.2f}s.",
                 flush=True,
             )
-        if rows:
-            write_csv(config.output_dir / "frame_scores.csv", rows)
+        if config.evaluate:
+            write_csv(
+                config.output_dir / "frame_scores.csv",
+                rows,
+                fieldnames=[
+                    "sequence",
+                    "object_id",
+                    "interval_start",
+                    "interval_end",
+                    "frame_index",
+                    "frame_id",
+                    "method",
+                    "accepted",
+                    "j",
+                    "f",
+                    "jf",
+                ],
+            )
         count = sum(item["end"] - item["start"] - 1 for item in decisions)
         retained = sum(
-            item["end"] - item["start"] - 1 for item in decisions if item["accepted"] is not False
+            item["end"] - item["start"] - 1
+            for item in decisions
+            if item["strategy"] != "skipped" and item["accepted"] is not False
         )
         summary = {
             "filtering_enabled": config.interpolation.acceptance_threshold is not None,
@@ -406,8 +437,8 @@ def _run_sequence(
             "retained_intermediate_frames": retained,
             "coverage": retained / count,
             "intervals": decisions,
-            "metrics": _summarize(rows) if rows else None,
-            "aggregation": "frame mean for this single object/sequence; anchors excluded",
+            "metrics": _summarize(rows) if config.evaluate else None,
+            "aggregation": "Frame mean per available method. Fused denotes the final mask.",
         }
         write_json(config.output_dir / "summary.json", summary)
         reports = ["summary.json"] + (["frame_scores.csv"] if config.evaluate else [])

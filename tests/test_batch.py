@@ -12,6 +12,7 @@ from PIL import Image
 
 from ego_exo_matting.commands import main
 from ego_exo_matting.config import load_config
+from ego_exo_matting.evaluation import evaluate_scores
 from ego_exo_matting.experiment import prepare_batch, run_experiment
 
 
@@ -250,9 +251,11 @@ def test_invalid_later_object_anchor_fails_before_any_inference(batch_config_pat
     assert not config.output_dir.exists()
 
 
-@pytest.mark.parametrize("empty_indices", [(0, 1), (0, 2)])
-def test_enabled_empty_anchors_are_not_excluded_from_generation_or_evaluation(
-    batch_config_path, backend, empty_indices
+@pytest.mark.parametrize(
+    "empty_indices, strategy", [((0, 1), "backward"), ((1, 2), "forward"), ((0, 2), "skipped")]
+)
+def test_only_executed_passes_contribute_to_scores(
+    batch_config_path, backend, empty_indices, strategy
 ):
     for index in empty_indices:
         Image.fromarray(np.zeros((12, 16), np.uint8)).save(
@@ -266,16 +269,33 @@ def test_enabled_empty_anchors_are_not_excluded_from_generation_or_evaluation(
         index for index in empty_indices if index in (0, 2)
     ]
     output = run_experiment(config)
-    assert len(backend.instances[0].seeds) == 12
+    skipped = strategy == "skipped"
+    assert len(backend.instances[0].seeds) == (8 if skipped else 11)
     run_dir = output / "second/object_2"
     with (run_dir / "frame_scores.csv").open() as stream:
         rows = list(csv.DictReader(stream))
-    assert len(rows) == 3
-    # Both-empty anchors with a visible intermediate target remain a scored failure.
-    expected = "1.0" if 1 in empty_indices else "0.0"
-    assert next(row for row in rows if row["method"] == "forward")["jf"] == expected
-    assert json.loads((run_dir / "summary.json").read_text())["intermediate_frames"] == 1
-    assert not np.asarray(Image.open(run_dir / "interval_000000_000002/masks/000000.png")).any()
+    methods = set() if skipped else {strategy, "fused"}
+    assert {row["method"] for row in rows} == methods
+    assert len(rows) == len(methods)
+    interval = run_dir / "interval_000000_000002"
+    details = json.loads((interval / "interval.json").read_text())
+    assert details["strategy"] == strategy
+    if skipped:
+        assert details["reconstruction"] is None
+        assert not (interval / "logits.npz").exists()
+    else:
+        with np.load(interval / "logits.npz") as logits:
+            assert set(logits.files) == methods
+            np.testing.assert_array_equal(logits["fused"], logits[strategy])
+    for options in ({}, {"retained_only": True}, {"acceptance_threshold": 0.1}):
+        report = evaluate_scores(output, **options)
+        assert report["all_object_frames"] == 3
+        for method in ("forward", "backward", "fused"):
+            count = 3 if method in methods else 2
+            assert report["method_frames"][method] == count
+            assert report["scores"]["frame_mean"][method]["jf"] == pytest.approx(2 / count)
+            assert report["scores"]["object_mean"][method]["jf"] == pytest.approx(2 / count)
+            assert (report["objects"][-1]["metrics"][method] is None) == (method not in methods)
 
 
 def test_void_prompt_policy_is_audited_and_void_reference_pixels_remain_excluded(

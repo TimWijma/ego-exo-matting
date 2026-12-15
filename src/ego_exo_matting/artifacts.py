@@ -43,9 +43,9 @@ def read_json(path: Path):
     return json.loads(path.read_text())
 
 
-def write_csv(path: Path, rows: list[dict]) -> None:
+def write_csv(path: Path, rows: list[dict], *, fieldnames: list[str] | None = None) -> None:
     with atomic_file(path) as staged, staged.open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(stream, fieldnames=fieldnames or list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
 
@@ -115,19 +115,21 @@ def save_interval(
     for index, mask in enumerate(result.masks):
         # Local index filenames are safe even when source IDs contain path separators.
         Image.fromarray(mask.astype(np.uint8) * 255).save(masks_dir / f"{index:06d}.png")
-    if options.logit_storage != "none":
-        save_logits = np.savez_compressed if options.logit_storage == "compressed" else np.savez
-        save_logits(
-            directory / "logits.npz",
-            forward=result.forward_logits,
-            backward=result.backward_logits,
-            fused=result.fused_logits,
-        )
+    storage = options.logit_storage if result.fused_logits is not None else "none"
+    if storage != "none":
+        save_logits = np.savez_compressed if storage == "compressed" else np.savez
+        arrays = {"fused": result.fused_logits}
+        if result.forward_logits is not None:
+            arrays["forward"] = result.forward_logits
+        if result.backward_logits is not None:
+            arrays["backward"] = result.backward_logits
+        save_logits(directory / "logits.npz", **arrays)
     details = {
         "frames": [asdict(frame) for frame in video.frames],
         "accepted": result.accepted,
         "reconstruction": None,
-        "logit_storage": options.logit_storage,
+        "logit_storage": storage,
+        "strategy": result.strategy,
     }
     if result.reconstruction is not None:
         reconstruction = result.reconstruction

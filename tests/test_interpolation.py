@@ -81,19 +81,19 @@ def test_void_or_absent_anchors_raise_instead_of_skipping(video, interpolation_c
         )
 
 
-@pytest.mark.parametrize("empty_sides", [(True, False), (False, True), (True, True)])
-def test_empty_anchors_are_propagated_and_scored_when_explicitly_enabled(
-    video, interpolation_config, empty_sides
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_only_visible_anchor_seeds_tracking_and_both_endpoints_are_reconstructed(
+    video, interpolation_config, direction
 ):
     empty = ObjectMask(np.zeros(video.shape, bool), np.zeros(video.shape, bool))
-    left = empty if empty_sides[0] else anchor(video)
-    right = empty if empty_sides[1] else anchor(video)
+    visible = anchor(video)
+    forward = direction == "forward"
+    left, right = (visible, empty) if forward else (empty, visible)
     left_logits = np.where(left.foreground, 2.0, -2.0).astype(np.float32)
     right_logits = np.where(right.foreground, 2.0, -2.0).astype(np.float32)
     model = ScriptedModel(
         [
-            {index: left_logits for index in range(5)},
-            {index: right_logits for index in range(5)},
+            2.0,
             {index: left_logits for index in range(5)},
             {index: right_logits for index in range(5)},
         ]
@@ -101,13 +101,32 @@ def test_empty_anchors_are_propagated_and_scored_when_explicitly_enabled(
     result = interpolate_interval(
         video, left, right, model, replace(interpolation_config, allow_empty_anchors=True)
     )
-    assert len(model.calls) == 4
-    np.testing.assert_array_equal(model.calls[0][2], left.foreground)
-    np.testing.assert_array_equal(model.calls[1][2], right.foreground)
+    assert result.strategy == direction
+    assert [(a, b) for a, b, _ in model.calls] == [(0, 4) if forward else (4, 0), (2, 0), (2, 4)]
+    np.testing.assert_array_equal(model.calls[0][2], visible.foreground)
+    assert model.calls[1][2].all() and model.calls[2][2].all()
+    assert result.masks[1:-1].all()
+    assert (result.backward_logits if forward else result.forward_logits) is None
+    assert result.fused_logits is (result.forward_logits if forward else result.backward_logits)
     np.testing.assert_array_equal(result.masks[0], left.foreground)
     np.testing.assert_array_equal(result.masks[-1], right.foreground)
     assert result.reconstruction.left_score.jf == 1
     assert result.reconstruction.right_score.jf == 1
+
+
+def test_two_empty_anchors_skip_model_and_reconstruction(video, interpolation_config):
+    empty = ObjectMask(np.zeros(video.shape, bool), np.zeros(video.shape, bool))
+    model = ScriptedModel([])
+    result = interpolate_interval(
+        video, empty, empty, model, replace(interpolation_config, allow_empty_anchors=True)
+    )
+    assert not hasattr(model, "video")
+    assert result.strategy == "skipped"
+    assert result.forward_logits is result.backward_logits is result.fused_logits is None
+    assert result.masks.shape == (len(video.frames), *video.shape)
+    assert not result.masks.any()
+    assert result.reconstruction is None
+    assert result.accepted is None
 
 
 def test_void_background_policy_normalizes_only_prompts_and_preserves_scoring_void(
