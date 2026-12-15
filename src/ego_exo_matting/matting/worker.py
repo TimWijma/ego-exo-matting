@@ -19,7 +19,9 @@ from .base import MattingModel, validate_alpha
 from .outputs import check_arm
 
 
-def run_worker(request_path: Path, model: MattingModel | None = None, *, resume=False) -> Path:
+def run_worker(
+    request_path: Path, model: MattingModel | None = None, *, resume=False, image_root=Path()
+) -> Path:
     request = json.loads(request_path.read_text())
     output = Path(request["output_dir"])
     output.mkdir(parents=True, exist_ok=resume)
@@ -45,7 +47,7 @@ def run_worker(request_path: Path, model: MattingModel | None = None, *, resume=
         write_json(output / "job.json", record)
     try:
         for path, digest in request.get("input_sha256", {}).items():
-            if sha256(Path(path)) != digest:
+            if sha256(image_root / path) != digest:
                 raise ValueError(f"Model input changed before inference: {path}")
         for name, digest in request.get("model_assets_sha256", {}).items():
             if sha256(Path(request["model"]["options"][name])) != digest:
@@ -87,7 +89,7 @@ def run_worker(request_path: Path, model: MattingModel | None = None, *, resume=
             video = Video(
                 item["name"],
                 tuple(
-                    Frame(frame["id"], Path(frame["image"]), frame["timestamp"])
+                    Frame(frame["id"], image_root / frame["image"], frame["timestamp"])
                     for frame in item["frames"]
                 ),
             )
@@ -153,8 +155,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("request", type=Path)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--image-root", type=Path, default=Path())
     args = parser.parse_args()
-    run_worker(args.request, resume=args.resume)
+    run_worker(args.request, resume=args.resume, image_root=args.image_root)
 
 
 if __name__ == "__main__":

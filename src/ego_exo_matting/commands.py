@@ -19,6 +19,12 @@ def main(argv=None):
         cmd.add_argument("config", type=Path)
         cmd.add_argument("--env", default="local", help="Profile name or environment YAML path")
         cmd.add_argument("--run-id", help="Choose a distinct output directory")
+        cmd.add_argument(
+            "--camera",
+            nargs="?",
+            const="",
+            help="Process one Ego-Exo4D camera. Omit or leave empty for all qualifying cameras.",
+        )
         if name == "validate":
             cmd.add_argument(
                 "--metadata-only",
@@ -26,8 +32,14 @@ def main(argv=None):
                 help="List paired Ego-Exo4D tracks before staging videos",
             )
         if name == "run":
-            cmd.add_argument(
+            mode = cmd.add_mutually_exclusive_group()
+            mode.add_argument(
                 "--resume", action="store_true", help="Verify and reuse completed work"
+            )
+            mode.add_argument(
+                "--overwrite",
+                action="store_true",
+                help="Delete the selected run's contents and start from scratch",
             )
             cmd.add_argument("--dry-run", action="store_true", help="Same as validate")
     commands.add_parser("status", help="Show run progress").add_argument("run", type=Path)
@@ -66,6 +78,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.action in ("validate", "run"):
         root, spec, scratch = resolve(args.config, args.env, args.run_id)
+        if args.camera is not None:
+            if spec["type"] != "egoexo":
+                parser.error("--camera requires an Ego-Exo4D configuration.")
+            if args.camera:
+                spec["settings"]["camera"] = args.camera
+            else:
+                spec["settings"].pop("camera", None)
         if args.action == "validate" or args.dry_run:
             if args.action == "validate" and args.metadata_only:
                 if spec["type"] != "egoexo":
@@ -75,7 +94,11 @@ def main(argv=None):
                 plans = runs.validate(args.config.resolve(), spec, scratch)
             print(json.dumps({"directory": str(root), "plan": plans}, indent=2))
         else:
-            runs.execute(root, spec, scratch, args.resume)
+            if args.overwrite:
+                for path in (args.config, Path(args.env)):
+                    if path.is_file() and path.resolve().is_relative_to(root.resolve()):
+                        parser.error(f"Cannot overwrite a run containing its configuration: {path}")
+            runs.execute(root, spec, scratch, args.resume, overwrite=args.overwrite)
     elif args.action == "status":
         print(json.dumps(runs.status(args.run.resolve()), indent=2))
     elif args.action == "evaluate":

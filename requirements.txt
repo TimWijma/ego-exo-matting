@@ -1,0 +1,2 @@
+# Full experiment and test environment. Dependency declarations live in pyproject.toml.
+-e .[sam2,egoexo,dev]

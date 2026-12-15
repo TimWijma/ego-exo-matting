@@ -1,9 +1,9 @@
 # Running and inspecting experiments
 
-Install the project as described in the [README](../README.md). If the project
-was already installed before the CLI was added, refresh the editable install
-with `uv pip install --no-deps -e .` in the active environment. Install PyYAML
-if missing. Use `eem` or `python -m ego_exo_matting` from that environment.
+Follow the [installation guide](../README.md#install). Use `eem` or
+`python -m ego_exo_matting` from the active environment. Experiment inputs
+are YAML files. Keep the generated JSON snapshots and worker requests with
+their runs.
 
 ## Choose a configuration
 
@@ -11,11 +11,13 @@ if missing. Use `eem` or `python -m ego_exo_matting` from that environment.
 | --- | --- | --- |
 | `davis.yaml` | bmx-trees, object 1, frames 0 and 72 | `outputs/davis_propagation/bmx-trees` |
 | `davis_all.yaml` | All DAVIS validation objects, stride 24 | `outputs/davis_propagation/val_large` |
-| `egoexo.yaml` | Basketball, two cameras, frames 30 to 60 | `outputs/egoexo_propagation/basketball` |
+| `egoexo.yaml` | Basketball, two cameras, mask propagation | `outputs/egoexo_propagation/<run_id>` |
+| `egoexo_matting.yaml` | Basketball, two cameras, masks and alpha, frames 30 to 120 | `outputs/egoexo_matting/basketball` |
 | `videomatte.yaml` | Both VideoMatte partitions, dense and propagated guidance | `outputs/videomatte_matting/paired_tiny` |
 
-These example settings leave thesis baseline selection open. DAVIS and Ego-Exo4D use
-the SAM 2.1 Large weights. The paired experiment uses SAM 2.1 Tiny and
+These example settings leave thesis baseline selection open. The full DAVIS and
+Ego-Exo4D propagation examples use SAM 2.1 Large. The single DAVIS clip uses
+SAM 2.1 Tiny. Both matting examples use SAM 2.1 Tiny and
 SAM2Matting Tiny. Model files list the exact checkpoint names. Follow the
 [installation notes](../README.md#install) and [matting setup](matting.md#run)
 for dependencies and pretrained weights. The supplied inference settings request CUDA.
@@ -31,11 +33,19 @@ eem run "$cfg" --resume
 eem run "$cfg" --run-id another_run
 ```
 
-Use a new run ID when changing experimental settings. A fresh run refuses an
-existing directory. With `--resume`, a missing run starts from scratch. An
-existing run must match its resolved configuration and weights. Only one
-writer can own a run at a time. Use a filesystem that supports advisory file
-locks and atomic renames.
+By default, a fresh run refuses an existing directory. Use a new run ID to
+keep previous results. With `--resume`, a missing run starts from scratch
+and an existing run must match its resolved configuration and weights.
+
+Use `eem run "$cfg" --overwrite` to **delete the selected run's contents**
+and start over, even with changed settings. This clears predictions, progress
+checkpoints, logs, evaluations and previews before inference begins. If the
+new run fails, the old results are gone. You can combine `--overwrite` with
+`--run-id` to target a specific run. It conflicts with `--resume`.
+`--dry-run` only validates inputs, even with `--overwrite`.
+
+Only one writer can own a run at a time. Use a filesystem that supports
+advisory file locks and atomic renames.
 
 ## Compose an experiment
 
@@ -61,7 +71,8 @@ manifests remain relative to the manifest.
 
 ## Select Ego-Exo4D takes
 
-The common runner identifies ego and exo cameras from each capture's
+The runner uses the [official Relations mask decoder](https://github.com/facebookresearch/Ego4d/blob/main/ego4d/research/util/masks.py)
+and identifies ego and exo cameras from each capture's
 `is_ego` metadata. It matches the exact Relations object key within a take.
 A pair qualifies when both cameras have a mask entry for that object on
 at least one identical source frame in the requested span. The selection
@@ -83,8 +94,8 @@ cfg=configs/experiments/egoexo.yaml
 eem validate "$cfg" --metadata-only
 ```
 
-The example explicitly selects one basketball take and limits the test
-to original frames 30 through 60. To test multiple complete takes, copy
+The examples explicitly select one basketball take. Set `frames` to two
+inclusive source frame numbers. To test multiple complete takes, copy
 the YAML in the same directory, choose a new `run_id`, remove `frames` and
 edit `settings.selection`. An explicit list accepts names or UIDs.
 
@@ -118,11 +129,69 @@ Normal validation and inference require all selected video files.
 Missing files stop the run without substituting a different sample.
 A resume checks the resolved selection against the saved manifest.
 
+### Process one camera
+
+For either Ego-Exo4D experiment, pass an exact camera name to `eem validate`
+or `eem run`. Omit `--camera` or leave it empty to process all qualifying views.
+
 ```bash
+cfg=configs/experiments/egoexo_matting.yaml
+eem validate "$cfg" --metadata-only --camera cam04
+eem run "$cfg" --camera cam04 --run-id basketball_cam04 --resume
+eem run "$cfg" --camera aria01_214-1 --run-id basketball_ego --resume
+```
+
+The other view's annotations still establish that the object has a mask
+on the same frame in both views. Only the selected camera needs a staged
+video and runs propagation and optional matting. The plan keeps the paired
+camera and shared frame IDs as evidence. Random sampling draws from takes
+with qualifying pairs involving the requested camera. Explicitly selected
+takes without such a pair fail validation.
+
+Use the same camera when resuming. Choose a separate run ID to keep the
+all-camera results. For `eem render`, an empty `--camera` still lists choices.
+
+For propagation in all qualifying views, run the following commands.
+
+```bash
+cfg=configs/experiments/egoexo.yaml
 eem validate "$cfg"
-eem run "$cfg" --resume
+eem run "$cfg" --run-id basketball --resume
 eem render outputs/egoexo_propagation/basketball --object basketball --camera cam04
 ```
+
+## Generate Ego-Exo4D alpha mattes
+
+```bash
+cfg=configs/experiments/egoexo_matting.yaml
+run=outputs/egoexo_matting/basketball
+eem validate "$cfg"
+eem run "$cfg" --resume
+eem status "$run"
+eem render "$run" --object --camera --panels
+eem render "$run" --panels rgb mask alpha cutout
+```
+
+In an `egoexo` config, `model` selects the propagator. Adding `models` enables
+matting. For each shared object the runner first propagates its masks
+independently in each qualifying camera. It then runs SAM2Matting Tiny on each
+RGB frame and its corresponding binary mask. The example uses original frames
+30 through 120 inclusive, producing 91 mattes per camera. Frames 30, 60, 90
+and 120 use the annotation masks, including empty masks for labeled absences.
+Shared interval endpoints appear once. No reconstruction filtering or
+cross-view fusion is applied. These predictions have no ground-truth alpha
+for evaluation.
+
+The worker uses the same decoded images as propagation. Allow scratch space
+for all views of one object. Completed views are checkpointed independently.
+On resume, an interrupted view restarts matting after the runner verifies
+the saved propagation intervals. Under the run directory,
+`matting/<take UID>/<object>/requests/` records source frame IDs, timestamps,
+mask paths and input hashes. The corresponding
+`predictions/<model>/<camera>/sparse_propagated/` holds one compressed
+`.npz` per zero-based local frame index with a float32 `alpha` array.
+The default preview is `rgb mask alpha`. Use `--camera` to limit the preview
+to one view.
 
 ## Local and cluster execution
 
@@ -138,8 +207,8 @@ explicitly.
 | `CHECKPOINT_ROOT` | Pretrained weights directory |
 | `OUTPUT_ROOT` | Persistent experiment storage |
 | `SCRATCH_ROOT` | Temporary space accessible to the job |
-| `THIRD_PARTY_ROOT` | Parent of the SAM2Matting checkout for the paired example |
-| `MATTING_PYTHON` | Absolute Python executable for the paired model worker |
+| `THIRD_PARTY_ROOT` | Parent of the SAM2Matting checkout for either matting example |
+| `MATTING_PYTHON` | Absolute Python executable for the matting worker |
 
 Set these to paths available on the execution node. The runner reads mounted
 or staged data. It does not download datasets. Keep source and output paths
@@ -169,6 +238,7 @@ does not divide a dataset or assign train, validation or test splits.
     run.json               status, stage, attempts, job IDs and weight hashes
     logs/run.log           progress and failures
     predictions/           per-object intervals, camera runs or float mattes
+    matting/               Ego-Exo4D worker requests and predicted mattes, if enabled
     evaluation/            summary and applicable reports
     visualizations/        videos and frame metadata
 ```
@@ -200,9 +270,12 @@ from its beginning. Incomplete preparation is repeated. Scratch and hidden
 staging directories can remain after a forced kill. Resume does not consume
 unpublished predictions. Hash checks add I/O, especially for uncompressed logits.
 
-Propagation evaluation aggregates saved J and F scores. Optional
+[Propagation evaluation](propagation.md#score-reports) aggregates saved J
+and F scores into `evaluation/summary.json` and `evaluation/object_scores.csv`.
+Optional
 `--acceptance-threshold VALUE` applies a user-supplied reconstruction threshold
-to saved scores and writes a separate report. The original decisions are
+to saved scores and writes separate JSON and CSV reports, including the
+interval decisions. The original decisions are
 preserved. Ego-Exo4D has sparse prompts and no dense evaluation. Paired
 matting recomputes metrics against the original soft references over the
 same intermediate frames. See [protocol details](matting.md#chosen-protocol).
@@ -241,7 +314,7 @@ DAVIS void pixels appear gray. Shared anchors appear once. Multi-panel
 captions mark anchors and rejected candidates. Rendering includes candidates
 even if a downstream selection policy rejects them.
 
-The default matting layout is `rgb gt_alpha dense_alpha alpha`. The `gt_`
+The default VideoMatte layout is `rgb gt_alpha dense_alpha alpha`. The `gt_`
 prefix means reference, `dense_` means the dense-mask arm, and plain
 `alpha` or `cutout` means the propagated-mask arm. Cutouts use input RGB
 over a checkerboard. Video quantization is for inspection only.

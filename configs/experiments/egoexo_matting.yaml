@@ -1,0 +1,15 @@
+name: egoexo_matting
+run_id: basketball
+type: egoexo
+settings:
+  dataset: {include: ../datasets/egoexo.yaml}
+  selection:
+    strategy: explicit
+    takes: [uniandes_basketball_004_17]
+  frames: [30, 120]
+  model: {include: ../models/sam2_tiny.yaml}
+  interpolation: {include: ../methods/bidirectional.yaml}
+  artifacts: {logit_storage: none}
+  models:
+    - {include: ../models/sam2matting_tiny.yaml}
+  seed: 0

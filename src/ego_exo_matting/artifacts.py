@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .datasets import AnnotatedSequence, Video
+from .datasets import Video
 from .interpolation import InterpolationResult
 
 
@@ -166,22 +166,13 @@ def _save_preview(path: Path, video: Video, result: InterpolationResult) -> None
     canvas.save(path, quality=90)
 
 
-def load_saved_mask_frames(
-    run_dir: Path, *, sequence: AnnotatedSequence | None = None
-) -> tuple[dict, list[dict]]:
+def load_saved_mask_frames(run_dir: Path) -> tuple[dict, list[dict]]:
     """Resolve mask paths in source order, including each shared anchor once."""
     run = json.loads((run_dir / "run.json").read_text())
     summary = json.loads((run_dir / "summary.json").read_text())
     if run["status"] != "completed":
         raise ValueError("Only completed runs can be rendered.")
-    if sequence is None:
-        source_frames = run["frame_manifest"]
-    else:
-        if run["data"]["sequence"] != sequence.video.name:
-            raise ValueError("The supplied sequence differs from the saved run.")
-        source_frames = [
-            {"id": frame.id, "timestamp": frame.timestamp} for frame in sequence.video.frames
-        ]
+    source_frames = run["frame_manifest"]
     anchors = set(run["data"]["anchors"])
     frames = {}
     previous_end = None

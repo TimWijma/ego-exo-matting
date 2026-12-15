@@ -3,17 +3,19 @@
 import fcntl
 import json
 import os
+import shutil
 import sys
 import tempfile
 import traceback
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote
 
 from . import egoexo, experiment
 from .artifacts import read_json, sha256, write_json
 from .config import parse_config
-from .evaluation import evaluate_scores
+from .evaluation import evaluate_scores, save_score_report
 from .matting import experiment as paired
 from .matting.config import parse_config as parse_matting
 from .matting.evaluation import evaluate as score_mattes
@@ -67,11 +69,79 @@ def _checkpoints(settings):
     return paths
 
 
+def _clear_run(root, spec, scratch):
+    """Replace a managed run while retaining the inode locked by all writers."""
+    entries = [p for p in root.iterdir() if p.name != ".lock"]
+    if not entries:
+        return
+    snapshot = root / "config.json"
+    if not snapshot.is_file() or snapshot.is_symlink():
+        raise ValueError(f"Refusing to overwrite an unrelated directory: {root}")
+    old = read_json(snapshot)
+    if (
+        not isinstance(old, dict)
+        or set(old) != {"name", "run_id", "type", "settings"}
+        or (old["name"], old["run_id"]) != (spec["name"], spec["run_id"])
+    ):
+        raise ValueError(f"Refusing to overwrite an unrelated run: {root}")
+
+    settings = spec["settings"]
+    data = settings.get("dataset", {})
+    protected = [Path.cwd(), scratch, *_checkpoints(settings)]
+    protected.extend(data[k] for k in ("path", "root", "annotations") if k in data)
+    for model in settings.get("models", []):
+        protected.append(model["python"])
+        if "repository" in model["options"]:
+            protected.append(model["options"]["repository"])
+    if data.get("type") in ("manifest", "alpha_manifest"):
+        manifest = Path(data["path"])
+        for sequence in read_json(manifest)["sequences"].values():
+            for frame in sequence["frames"]:
+                protected.extend(
+                    manifest.parent / frame[k]
+                    for k in ("image", "annotation", "alpha")
+                    if frame.get(k)
+                )
+    target = root.resolve()
+    if data.get("type") == "davis":
+        for name in ("JPEGImages", "Annotations", "ImageSets"):
+            if target.is_relative_to((Path(data["root"]) / name).resolve()):
+                raise ValueError(f"Refusing to overwrite DAVIS data: {target}")
+    for path in protected:
+        if Path(path).absolute().is_relative_to(target) or Path(path).resolve().is_relative_to(
+            target
+        ):
+            raise ValueError(f"Refusing to overwrite a run containing an input: {path}")
+
+    # Keep the snapshot until last so interrupted cleanup can be retried.
+    for path in entries:
+        if path == snapshot:
+            continue
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+    snapshot.unlink()
+
+
 @contextmanager
-def run_session(root, spec, scratch, resume):
-    root.mkdir(exist_ok=resume, parents=True)
+def run_session(root, spec, scratch, resume, *, overwrite=False):
+    if resume and overwrite:
+        raise ValueError("Choose either --resume or --overwrite.")
+    if overwrite and (
+        root.is_symlink() or root.parent.is_symlink() or (root / ".lock").is_symlink()
+    ):
+        raise ValueError(f"Refusing to overwrite a symbolic link: {root}")
+    try:
+        root.mkdir(exist_ok=resume or overwrite, parents=True)
+    except FileExistsError as exc:
+        raise FileExistsError(
+            f"Run already exists: {root}. Use --resume, --overwrite or a new --run-id."
+        ) from exc
     with (root / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if overwrite:
+            _clear_run(root, spec, scratch)
         snapshot = root / "config.json"
         if snapshot.exists():
             if read_json(snapshot) != spec:
@@ -106,6 +176,7 @@ def run_session(root, spec, scratch, resume):
             "started": now(),
             "scratch": str(scratch),
             "resume": resume,
+            "overwrite": overwrite,
             "slurm_job_id": os.getenv("SLURM_JOB_ID"),
             "slurm_array_task_id": os.getenv("SLURM_ARRAY_TASK_ID"),
         }
@@ -148,14 +219,16 @@ def validate(path, spec, scratch):
     return experiment.prepare_batch(config) if config.is_batch else experiment.prepare(config)[2]
 
 
-def execute(root, spec, scratch, resume):
+def execute(root, spec, scratch, resume, *, overwrite=False):
     settings = spec["settings"]
     path = root / "config.json"
     kind = spec["type"]
-    with run_session(root, spec, scratch, resume) as stage:
+    with run_session(root, spec, scratch, resume, overwrite=overwrite) as stage:
         if kind == "egoexo":
-            stage("propagate")
-            egoexo.process(path, settings, validate=False, resume=resume, scratch=scratch)
+            stage("prepare")
+            egoexo.process(
+                path, settings, validate=False, resume=resume, scratch=scratch, stage=stage
+            )
         elif kind == "propagation":
             stage("propagate")
             config = parse_config(path, settings)
@@ -195,7 +268,7 @@ def evaluate(root: Path, *, retained_only=False, acceptance_threshold=None):
         if retained_only or acceptance_threshold is not None:
             raise ValueError("The paired matting protocol does not filter predictions.")
         config = parse_matting(root / "config.json", spec["settings"])
-        report = score_mattes(config, output=root / "evaluation")
+        report = score_mattes(config)
         print(json.dumps(report["aggregates"], indent=2))
     elif spec["type"] == "propagation" and spec["settings"]["evaluate"]:
         report = evaluate_scores(
@@ -206,7 +279,7 @@ def evaluate(root: Path, *, retained_only=False, acceptance_threshold=None):
         name = "retained" if retained_only else "summary"
         if acceptance_threshold is not None:
             name = f"threshold_{acceptance_threshold}"
-        write_json(root / "evaluation" / f"{name}.json", report)
+        save_score_report(root / "evaluation", name, report)
         print(json.dumps(report["scores"], indent=2))
     else:
         raise ValueError("This run has no dense evaluation scores.")
@@ -235,6 +308,18 @@ def status(root: Path):
             }
         )
     record["propagation"] = progress
+    if record["type"] == "egoexo" and "models" in saved_config(root)["settings"]:
+        record["matting"] = [
+            {
+                "take_uid": unquote(path.parents[3].name),
+                "object": unquote(path.parents[2].name),
+                "model": path.parent.name,
+                "status": job["status"],
+                "completed_views": [entry["sequence"] for entry in job["predictions"]],
+            }
+            for path in sorted(root.glob("matting/*/*/predictions/*/job.json"))
+            for job in [read_json(path)]
+        ]
     if record["type"] == "matting":
         record["matting"] = [
             {

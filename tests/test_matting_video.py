@@ -1,18 +1,20 @@
 import json
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import pytest
 from PIL import Image
 
+from ego_exo_matting import visualization
 from ego_exo_matting.artifacts import sha256
-from ego_exo_matting.matting.video import VideoExportConfig, export_sequence_videos
+from ego_exo_matting.matting.config import VideoExportConfig
 
 
 @pytest.fixture
-def saved_mattes(tmp_path):
+def saved_mattes(tmp_path, monkeypatch):
     frames = []
     predictions = tmp_path / "predictions"
     for arm in ("dense_gt", "sparse_propagated"):
@@ -43,6 +45,14 @@ def saved_mattes(tmp_path):
         "anchors": [0, 2],
         "evaluation_indices": [1],
     }
+    # Exercise panel composition and encoding with an already verified prediction index.
+    config = SimpleNamespace(video=VideoExportConfig(), models=[{"id": "test"}])
+    monkeypatch.setattr(
+        visualization, "saved_config", lambda root: {"type": "matting", "settings": {}}
+    )
+    monkeypatch.setattr(visualization, "parse_config", lambda path, settings: config)
+    monkeypatch.setattr(visualization, "load_prepared", lambda cfg: {"sequences": [sequence]})
+    monkeypatch.setattr(visualization, "prediction_root", lambda *args: predictions)
     return sequence, predictions
 
 
@@ -55,10 +65,10 @@ def test_video_options_are_explicit_and_validated():
 
 
 def test_export_rejects_nonuniform_timestamps(saved_mattes, tmp_path):
-    sequence, predictions = saved_mattes
+    sequence, _ = saved_mattes
     sequence["frames"][2]["timestamp"] = 1.1
-    with pytest.raises(ValueError, match="no resampling"):
-        export_sequence_videos(sequence, predictions, tmp_path / "videos", VideoExportConfig())
+    with pytest.raises(ValueError, match="No resampling"):
+        visualization.render(tmp_path, output_dir=tmp_path / "videos")
     assert not (tmp_path / "videos").exists()
 
 
@@ -67,12 +77,16 @@ def test_export_rejects_nonuniform_timestamps(saved_mattes, tmp_path):
     reason="Video integration check requires ffmpeg/ffprobe.",
 )
 def test_videos_keep_soft_alpha_alignment_and_preserve_sources(saved_mattes, tmp_path):
-    sequence, predictions = saved_mattes
+    _, predictions = saved_mattes
     sources = [*predictions.rglob("*.npz"), *tmp_path.glob("*.png")]
     before = {p: sha256(p) for p in sources}
     output = tmp_path / "videos"
-    paths = export_sequence_videos(sequence, predictions, output, VideoExportConfig(enabled=True))
-    assert set(paths) == {"comparison", "alpha_comparison"}
+    paths = {}
+    for kind, panels in {
+        "comparison": ["rgb", "gt_cutout", "dense_cutout", "cutout"],
+        "alpha_comparison": ["gt_alpha", "dense_alpha", "alpha"],
+    }.items():
+        (paths[kind],) = visualization.render(tmp_path, output_dir=output, panels=panels)
     for kind, path in paths.items():
         stream = json.loads(
             subprocess.check_output(
@@ -105,10 +119,10 @@ def test_videos_keep_soft_alpha_alignment_and_preserve_sources(saved_mattes, tmp
             ) == pytest.approx(expected, abs=3)
     finally:
         capture.release()
-    metadata = json.loads((output / "videos.json").read_text())
-    assert metadata["frame_indices"] == [0, 1, 2]
-    assert metadata["frame_ids"] == ["source_0", "source_1", "source_2"]
-    assert metadata["evaluation_indices"] == [1]
+    frames = json.loads(paths["alpha_comparison"].with_suffix(".json").read_text())["frames"]
+    assert [f["index"] for f in frames] == [0, 1, 2]
+    assert [f["id"] for f in frames] == ["source_0", "source_1", "source_2"]
+    assert [f["index"] for f in frames if not f["anchor"]] == [1]
     assert {p: sha256(p) for p in sources} == before
     # A failed refresh must preserve the previous complete videos.
     previous = {p: sha256(p) for p in paths.values()}
@@ -116,5 +130,7 @@ def test_videos_keep_soft_alpha_alignment_and_preserve_sources(saved_mattes, tmp
         predictions / "example/dense_gt/000001.npz", alpha=np.full((24, 32), np.nan, np.float32)
     )
     with pytest.raises(ValueError, match="Predicted alpha"):
-        export_sequence_videos(sequence, predictions, output, VideoExportConfig(enabled=True))
+        visualization.render(
+            tmp_path, output_dir=output, panels=["gt_alpha", "dense_alpha", "alpha"], overwrite=True
+        )
     assert {p: sha256(p) for p in paths.values()} == previous

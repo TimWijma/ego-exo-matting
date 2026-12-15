@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -12,7 +13,10 @@ from PIL import Image
 from ego_exo_matting.artifacts import read_json, write_json
 from ego_exo_matting.commands import main
 from ego_exo_matting.egoexo import selection_plan
+from ego_exo_matting.matting.base import MattePrediction
+from ego_exo_matting.matting.worker import run_worker
 from ego_exo_matting.runs import status
+from ego_exo_matting.visualization import render_choices
 
 pytest.importorskip("ijson")
 
@@ -102,7 +106,39 @@ def test_sampling_is_over_eligible_takes_before_video_staging(settings, capsys):
         selection_plan(settings)
 
 
-def test_shared_tracks_run_once_per_camera_with_sparse_anchors(settings, tmp_path, monkeypatch):
+def test_camera_filter_keeps_pair_evidence_but_only_schedules_one_view(settings):
+    ego = selection_plan({**settings, "camera": "gp01"})["takes"][0]
+    assert list(ego["videos"]) == ["gp01"]
+    assert [obj["object"] for obj in ego["objects"]] == ["mug/0", "spoon"]
+    assert all(obj["cameras"] == ["gp01"] for obj in ego["objects"])
+    exo = selection_plan({**settings, "camera": "gp03"})["takes"][0]
+    assert list(exo["videos"]) == ["gp03"]
+    assert exo["objects"] == [
+        {
+            "object": "mug/0",
+            "cameras": ["gp03"],
+            "pairs": [{"ego": "gp01", "exo": "gp03", "shared_frames": [0]}],
+        }
+    ]
+    with pytest.raises(ValueError, match="gp03"):
+        selection_plan({**settings, "camera": "gp03", "frames": [3, 6]})
+    with pytest.raises(ValueError, match="unknown"):
+        selection_plan({**settings, "camera": "unknown"})
+
+
+@pytest.mark.parametrize("command", ["run", "validate"])
+def test_camera_flag_requires_egoexo(command, capsys):
+    config = Path(__file__).resolve().parents[1] / "configs/experiments/davis.yaml"
+    with pytest.raises(SystemExit) as exc:
+        main([command, str(config), "--camera", "cam04"])
+    assert exc.value.code == 2
+    assert "--camera requires an Ego-Exo4D" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("matting", [False, True])
+def test_shared_tracks_run_once_per_camera_with_sparse_anchors(
+    settings, tmp_path, monkeypatch, matting, capsys
+):
     pytest.importorskip("torch")
     from ego_exo_matting.datasets.manifest import ManifestDataset
 
@@ -128,6 +164,10 @@ def test_shared_tracks_run_once_per_camera_with_sparse_anchors(settings, tmp_pat
         seed=0,
         artifacts={"logit_storage": "none"},
     )
+    if matting:
+        settings["models"] = [
+            {"id": "test", "backend": "stub:make", "python": sys.executable, "options": {}}
+        ]
     path = tmp_path / "config.yaml"
     write_json(path, {"type": "egoexo", "name": "paired", "run_id": "test", "settings": settings})
     env = tmp_path / "env.yaml"
@@ -135,6 +175,12 @@ def test_shared_tracks_run_once_per_camera_with_sparse_anchors(settings, tmp_pat
     args = [str(path), "--env", str(env)]
     root = tmp_path / "out/paired/test"
     main(["validate", *args, "--metadata-only"])
+    full = json.loads(capsys.readouterr().out)
+    main(["validate", *args, "--metadata-only", "--camera"])
+    assert json.loads(capsys.readouterr().out) == full
+    main(["validate", *args, "--metadata-only", "--camera", "gp03"])
+    plan = json.loads(capsys.readouterr().out)["plan"]
+    assert list(plan["takes"][0]["videos"]) == ["gp03"]
     assert not root.exists()
     with pytest.raises(FileNotFoundError, match="Stage"):
         main(["run", *args])
@@ -172,15 +218,77 @@ def test_shared_tracks_run_once_per_camera_with_sparse_anchors(settings, tmp_pat
     monkeypatch.setattr("ego_exo_matting.egoexo.extract_manifest", extract)
     monkeypatch.setattr("ego_exo_matting.experiment.build_model", lambda cfg: Model())
     monkeypatch.setattr("ego_exo_matting.experiment.environment_info", lambda: {})
-    main(["run", *args, "--resume"])
+    matte_calls = []
+    if matting:
+
+        class MatteModel:
+            def predict(self, video, masks):
+                matte_calls.append(video.name)
+                assert list(masks) == list(range(7))
+                for i, mask in masks.items():
+                    assert video.frames[i].id == str(i)
+                    with Image.open(mask) as image:
+                        yield MattePrediction(i, np.asarray(image).astype(np.float32) / 255)
+                    if len(matte_calls) == 2:
+                        raise RuntimeError("interrupted during second view")
+
+        def worker(command, log):
+            run_worker(
+                Path(command[-1]),
+                MatteModel(),
+                resume="--resume" in command,
+                image_root=Path(command[command.index("--image-root") + 1]),
+            )
+
+        monkeypatch.setattr("ego_exo_matting.matting.experiment._subprocess", worker)
+        with pytest.raises(RuntimeError, match="second view"):
+            main(["run", *args, "--resume"])
+        assert status(root)["matting"][0]["completed_views"] == ["tea/gp01"]
+        assert len(calls) == 6  # All three views propagated before matting.
+        env.write_text("outputs: out\nscratch: different_node\n")
+    main(["run", *args, "--resume", "--camera"])
     assert len(calls) == 10
     assert len(status(root)["propagation"]) == 5
     assert len(list(root.glob("predictions/*/mug%2F0/*/source.json"))) == 3
     main(["run", *args, "--resume"])
     assert len(calls) == 10
+    if matting:
+        assert matte_calls == [
+            "tea/gp01",
+            "tea/gp02",
+            "tea/gp02",
+            "tea/gp03",
+            "tea/gp01",
+            "tea/gp02",
+        ]
+        assert len(list(root.glob("matting/**/*.npz"))) == 35
+        assert all(job["status"] == "completed" for job in status(root)["matting"])
+        assert render_choices(root)["panels"] == ("rgb", "mask", "overlay", "alpha", "cutout")
+        # A labeled absence is passed to the model as an empty mask.
+        view = root / "matting/tea-uid/mug%2F0/predictions/test/gp01/sparse_propagated"
+        with np.load(view / "000006.npz") as matte:
+            assert not matte["alpha"].any()
     if shutil.which("ffmpeg"):
-        main(["render", str(root), "--object", "mug/0", "--camera", "gp01", "--panels", "mask"])
+        panels = ["mask", "alpha"] if matting else ["mask"]
+        main(["render", str(root), "--object", "mug/0", "--camera", "gp01", "--panels", *panels])
         assert len(list(root.glob("visualizations/**/*.mp4"))) == 1
+    # Only the selected exo video needs to be staged, even for full validation.
+    (tmp_path / "tea/gp01.mp4").unlink()
+    single = [*args, "--run-id", "single", "--camera", "gp03"]
+    capsys.readouterr()
+    main(["run", *single, "--dry-run"])
+    assert [v["camera"] for v in json.loads(capsys.readouterr().out)["plan"]["views"]] == ["gp03"]
+    calls.clear()
+    matte_calls.clear()
+    main(["run", *single])
+    assert calls == ["tea/gp03", "tea/gp03"]
+    assert matte_calls == (["tea/gp03"] if matting else [])
+    output = root.parent / "single"
+    assert read_json(output / "config.json")["settings"]["camera"] == "gp03"
+    assert read_json(output / "selection.json") == plan
+    assert render_choices(output)["camera"] == ["gp03"]
+    with pytest.raises(ValueError, match="configuration changed"):
+        main(["run", *args, "--run-id", "single", "--resume"])
     annotations = Path(settings["dataset"]["annotations"])
     data = read_json(annotations)
     del data["annotations"]["tea-uid"]["object_masks"]["spoon"]

@@ -6,29 +6,38 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from ego_exo_matting.datasets import AnnotatedSequence, Frame, Video
-from ego_exo_matting.video import export_comparison_videos
+from ego_exo_matting.artifacts import sha256, write_json
+from ego_exo_matting.visualization import render
 
 
 @pytest.fixture
 def saved_video(tmp_path):
     frames = []
-    annotations = {}
     mask = np.zeros((24, 32), np.uint8)
     mask[6:18, 8:24] = 255
     for index in range(5):
         image_path = tmp_path / f"image_{index}.png"
         Image.new("RGB", (32, 24), (20 * index, 40, 100)).save(image_path)
-        frames.append(Frame(str(index), image_path, index / 4))
-        annotations[index] = tmp_path / f"label_{index}.png"
-        Image.fromarray((mask > 0).astype(np.uint8)).save(annotations[index])
-    sequence = AnnotatedSequence(Video("example", tuple(frames)), annotations)
-    run_dir = tmp_path / "run"
+        annotation = tmp_path / f"label_{index}.png"
+        Image.fromarray((mask > 0).astype(np.uint8)).save(annotation)
+        frames.append(
+            dict(
+                id=str(index),
+                image_path=str(image_path),
+                annotation=str(annotation),
+                timestamp=index / 4,
+            )
+        )
+    write_json(tmp_path / "config.json", {"type": "propagation", "settings": {}})
+    write_json(tmp_path / "run.json", {"config_sha256": sha256(tmp_path / "config.json")})
+    run_dir = tmp_path / "predictions"
     run_dir.mkdir()
     (run_dir / "run.json").write_text(
         json.dumps(
             {
                 "status": "completed",
+                "config": {"dataset": {"type": "manifest"}},
+                "frame_manifest": frames,
                 "data": {"sequence": "example", "object_id": 1, "anchors": [0, 2, 4]},
             }
         )
@@ -58,7 +67,7 @@ def saved_video(tmp_path):
         )
         for offset in range(3):
             Image.fromarray(mask).save(directory / "masks" / f"{offset:06d}.png")
-    return sequence, run_dir
+    return tmp_path
 
 
 @pytest.mark.skipif(
@@ -66,11 +75,9 @@ def saved_video(tmp_path):
     reason="Video integration check requires ffmpeg and ffprobe.",
 )
 def test_exported_videos_have_aligned_frames_and_shared_anchor_once(saved_video, tmp_path):
-    sequence, run_dir = saved_video
     output = tmp_path / "videos"
-    paths = export_comparison_videos(sequence, run_dir=run_dir, output_dir=output, fps=4)
-    assert set(paths) == {"original", "interpolated", "comparison"}
-    for kind, path in paths.items():
+    for panels in (["rgb"], ["overlay"], ["rgb", "gt_overlay", "overlay"]):
+        (path,) = render(saved_video, output_dir=output, panels=panels)
         stream = json.loads(
             subprocess.check_output(
                 [
@@ -90,35 +97,43 @@ def test_exported_videos_have_aligned_frames_and_shared_anchor_once(saved_video,
         assert stream["codec_name"] == "h264"
         assert int(stream["nb_frames"]) == 5
         assert stream["r_frame_rate"] == "4/1"
-        assert stream["width"] == (96 if kind == "comparison" else 32)
-        assert stream["height"] == (56 if kind == "comparison" else 24)
-    manifest = json.loads((output / "videos.json").read_text())
+        assert stream["width"] == 32 * len(panels)
+        assert stream["height"] == (76 if len(panels) > 1 else 24)
+    manifest = json.loads(path.with_suffix(".json").read_text())
     assert [frame["index"] for frame in manifest["frames"]] == [0, 1, 2, 3, 4]
     assert [frame["index"] for frame in manifest["frames"] if frame["anchor"]] == [0, 2, 4]
     with pytest.raises(FileExistsError):
-        export_comparison_videos(sequence, run_dir=run_dir, output_dir=output, fps=4)
+        render(saved_video, output_dir=output, panels=panels)
 
 
 def test_video_export_rejects_timing_changes(saved_video, tmp_path):
-    sequence, run_dir = saved_video
-    with pytest.raises(ValueError, match="no resampling"):
-        export_comparison_videos(sequence, run_dir=run_dir, output_dir=tmp_path / "wrong", fps=24)
+    run_dir = saved_video / "predictions"
+    path = run_dir / "run.json"
+    run = json.loads(path.read_text())
+    run["frame_manifest"][1]["timestamp"] = 0.3
+    write_json(path, run)
+    path = run_dir / "interval_000000_000002/interval.json"
+    interval = json.loads(path.read_text())
+    interval["frames"][1]["timestamp"] = 0.3
+    write_json(path, interval)
+    with pytest.raises(ValueError, match="No resampling"):
+        render(saved_video, output_dir=tmp_path / "wrong")
     assert not (tmp_path / "wrong").exists()
 
 
 def test_video_export_rejects_wrong_frame_identity(saved_video, tmp_path):
-    sequence, run_dir = saved_video
+    run_dir = saved_video / "predictions"
     path = run_dir / "interval_000000_000002/interval.json"
     details = json.loads(path.read_text())
     details["frames"][1]["id"] = "wrong-frame"
     path.write_text(json.dumps(details))
     with pytest.raises(ValueError, match="identity/time"):
-        export_comparison_videos(sequence, run_dir=run_dir, output_dir=tmp_path / "wrong", fps=4)
+        render(saved_video, output_dir=tmp_path / "wrong")
 
 
 def test_video_export_rejects_disagreeing_shared_anchors(saved_video, tmp_path):
-    sequence, run_dir = saved_video
+    run_dir = saved_video / "predictions"
     path = run_dir / "interval_000002_000004/masks/000000.png"
     Image.fromarray(np.zeros((24, 32), np.uint8)).save(path)
     with pytest.raises(ValueError, match="inconsistent"):
-        export_comparison_videos(sequence, run_dir=run_dir, output_dir=tmp_path / "wrong", fps=4)
+        render(saved_video, output_dir=tmp_path / "wrong")

@@ -2,10 +2,11 @@
 
 import argparse
 import hashlib
-import json
 import subprocess
 from pathlib import Path
 from urllib.request import urlopen
+
+from ego_exo_matting.settings import resolve
 
 CHECKPOINT_REVISION = "4315db9c60d27fde396b09765748a0ca6c97bed5"
 CHECKPOINT_SHA256 = "5b9321e3b51bc20f5b84c208746cc083dd3053dd701590f2e88dc8640afcc39d"
@@ -22,19 +23,21 @@ def sha256(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "configs/videomatte_matting.json")
-    config = parser.parse_args().config.resolve()
-    models = json.loads(config.read_text())["models"]
+    parser.add_argument("--config", type=Path, default=ROOT / "configs/experiments/videomatte.yaml")
+    parser.add_argument("--env", default="local", help="Profile name or environment YAML path")
+    args = parser.parse_args()
+    _, spec, _ = resolve(args.config, args.env)
+    models = [m for m in spec["settings"].get("models", []) if m["backend"] == "sam2matting"]
+    if not models:
+        parser.error("Choose an experiment with a SAM2Matting model.")
     for model in models:
-        if model["backend"] != "sam2matting":
-            continue
         options = model["options"]
         # This helper fetches the tested Tiny checkpoint only. Other variants
         # supply their own audited checkpoint path and source checkout.
-        checkpoint = (config.parent / options["checkpoint"]).resolve()
+        checkpoint = Path(options["checkpoint"])
         if checkpoint.name != "SAM2Matting-SAM2.1Tiny.pt":
             raise ValueError("Setup helper supports the Tiny checkpoint only.")
-        repository = (config.parent / options["repository"]).resolve()
+        repository = Path(options["repository"])
         if not repository.exists():
             repository.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(

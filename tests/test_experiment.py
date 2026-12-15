@@ -219,6 +219,43 @@ def test_common_cli_resumes_only_committed_intervals(config_path, monkeypatch, c
         main(["run", *args, "--resume"])
 
 
+def test_common_cli_overwrite_starts_fresh(config_path, monkeypatch):
+    pytest.importorskip("torch")
+    from ego_exo_matting.commands import main
+
+    raw = json.loads(config_path.read_text())
+    raw.pop("output_dir")
+    spec = {"name": "example", "type": "propagation", "run_id": "test", "settings": raw}
+    config_path.write_text(json.dumps(spec))
+    env = config_path.parent / "local.yaml"
+    env.write_text("outputs: out\nscratch: tmp\n")
+    root = config_path.parent / "out/example/test"
+    monkeypatch.setattr("ego_exo_matting.models.sam2.SAM2Propagator", CopyMaskModel)
+    monkeypatch.setattr("ego_exo_matting.experiment.environment_info", lambda: {})
+    args = ["run", str(config_path), "--env", str(env), "--overwrite"]
+    main(args)
+    stale = root / "visualizations/old.mp4"
+    stale.write_bytes(b"old")
+    old_lock = (root / ".lock").stat().st_ino
+    raw["seed"] += 1
+    config_path.write_text(json.dumps(spec))
+    with pytest.raises(SystemExit) as exc:
+        main([*args, "--resume"])
+    assert exc.value.code == 2
+    main([*args, "--dry-run"])
+    assert stale.read_bytes() == b"old"
+    assert json.loads((root / "config.json").read_text())["settings"]["seed"] == 0
+    main(args)
+    assert not stale.exists()
+    assert (root / ".lock").stat().st_ino == old_lock
+    assert json.loads((root / "config.json").read_text())["settings"]["seed"] == 1
+    state = json.loads((root / "run.json").read_text())
+    assert state["status"] == "completed" and len(state["attempts"]) == 1
+    assert state["attempts"][0]["overwrite"] is True
+    assert (root / "logs/run.log").read_text().count("Run directory") == 1
+    assert (root / "evaluation/summary.json").is_file()
+
+
 def test_common_render_reads_saved_run_only(config_path, monkeypatch):
     import shutil
     import subprocess

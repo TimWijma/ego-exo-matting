@@ -29,8 +29,10 @@ def test_profile_composition_no_silent_overrides(tmp_path, monkeypatch):
     assert scratch == tmp_path / "SCRATCH_ROOT"
     raw = spec["settings"]
     assert raw["dataset"]["root"] == str(tmp_path / "DATASET_ROOT/DAVIS")
-    assert raw["model"]["checkpoint"] == str(tmp_path / "CHECKPOINT_ROOT/sam2.1_hiera_large.pt")
-    assert raw["interpolation"] == read_json(ROOT / "configs/davis_sam2.json")["interpolation"]
+    assert raw["model"]["checkpoint"] == str(tmp_path / "CHECKPOINT_ROOT/sam2.1_hiera_tiny.pt")
+    assert raw["interpolation"] == yaml.safe_load(
+        (ROOT / "configs/methods/bidirectional.yaml").read_text()
+    )
     assert not root.exists()
     with pytest.raises(ValueError, match="run_id"):
         resolve(cfg, "cluster", "../escape")
@@ -41,6 +43,30 @@ def test_profile_composition_no_silent_overrides(tmp_path, monkeypatch):
     bad.write_text("include: bad.yaml\n")
     with pytest.raises(ValueError, match="Circular include"):
         resolve(bad, str(ROOT / "configs/environments/local.yaml"))
+
+
+def test_egoexo_matting_cluster_profile(tmp_path, monkeypatch):
+    for key in (
+        "DATASET_ROOT",
+        "CHECKPOINT_ROOT",
+        "OUTPUT_ROOT",
+        "SCRATCH_ROOT",
+        "THIRD_PARTY_ROOT",
+        "MATTING_PYTHON",
+    ):
+        monkeypatch.setenv(key, str(tmp_path / key))
+    root, spec, scratch = resolve(ROOT / "configs/experiments/egoexo_matting.yaml", "cluster")
+    assert root == tmp_path / "OUTPUT_ROOT/egoexo_matting/basketball"
+    assert scratch == tmp_path / "SCRATCH_ROOT"
+    settings = spec["settings"]
+    assert settings["dataset"]["root"] == str(tmp_path / "DATASET_ROOT/egoexo")
+    assert settings["frames"] == [30, 120]
+    weights = tmp_path / "CHECKPOINT_ROOT"
+    assert settings["model"]["checkpoint"] == str(weights / "sam2.1_hiera_tiny.pt")
+    (model,) = settings["models"]
+    assert model["python"] == str(tmp_path / "MATTING_PYTHON")
+    assert model["options"]["repository"] == str(tmp_path / "THIRD_PARTY_ROOT/SAM2Matting")
+    assert model["options"]["checkpoint"] == str(weights / "SAM2Matting-SAM2.1Tiny.pt")
 
 
 def test_run_excludes_concurrent_writers_and_changed_weights(tmp_path):
@@ -57,10 +83,48 @@ def test_run_excludes_concurrent_writers_and_changed_weights(tmp_path):
     with run_session(root, spec, scratch, False):
         with pytest.raises(BlockingIOError), run_session(root, spec, scratch, True):
             pytest.fail("A concurrent job acquired the lock")
+        with (
+            pytest.raises(BlockingIOError),
+            run_session(root, spec, scratch, False, overwrite=True),
+        ):
+            pytest.fail("A concurrent job overwrote an active run")
     weights.write_bytes(b"changed")
     with pytest.raises(ValueError, match="weights changed"), run_session(root, spec, scratch, True):
         pytest.fail("A different checkpoint was accepted")
     assert read_json(root / "run.json")["status"] == "completed"
+
+
+def test_overwrite_protects_unrelated_directories_symlinks_and_inputs(tmp_path):
+    root = tmp_path / "run"
+    root.mkdir()
+    weights = root / "checkpoint"
+    weights.write_bytes(b"model")
+    spec = {
+        "name": "example",
+        "type": "propagation",
+        "run_id": "test",
+        "settings": {"model": {"checkpoint": str(weights)}},
+    }
+    scratch = tmp_path / "scratch"
+    link = tmp_path / "link"
+    link.symlink_to(root)
+    with (
+        pytest.raises(ValueError, match="symbolic link"),
+        run_session(link, spec, scratch, False, overwrite=True),
+    ):
+        pytest.fail("Followed a symlink")
+    with (
+        pytest.raises(ValueError, match="unrelated"),
+        run_session(root, spec, scratch, False, overwrite=True),
+    ):
+        pytest.fail("Overwrote an unrelated directory")
+    (root / "config.json").write_text(json.dumps(spec))
+    with (
+        pytest.raises(ValueError, match="input"),
+        run_session(root, spec, scratch, False, overwrite=True),
+    ):
+        pytest.fail("Removed a model input")
+    assert weights.read_bytes() == b"model"
 
 
 def test_sbatch_runs_selected_config_with_external_backend(tmp_path):
@@ -94,7 +158,8 @@ class Backend:
     (tmp_path / "manifest.json").write_text(
         json.dumps({"sequences": {"sample": {"frames": frames}}})
     )
-    data = read_json(ROOT / "configs/davis_sam2.json")
+    _, spec, _ = resolve(ROOT / "configs/experiments/davis.yaml", "local")
+    data = spec["settings"]
     data.pop("output_dir")
     data.update(
         dataset={"type": "manifest", "path": "manifest.json"},

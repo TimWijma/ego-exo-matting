@@ -16,7 +16,7 @@ def _tracks(path, requested):
                 yield uid, item["take_name"], item.get("object_masks") or {}
 
 
-def _pairs(take, tracks, frames):
+def _pairs(take, tracks, frames, camera_filter):
     roles = {cam["cam_id"]: cam["is_ego"] for cam in take["capture"]["cameras"]}
     for name, cameras in sorted(tracks.items()):
         by_role = {True: {}, False: {}}
@@ -33,6 +33,9 @@ def _pairs(take, tracks, frames):
         pairs = []
         for ego, left in sorted(by_role[True].items()):
             for exo, right in sorted(by_role[False].items()):
+                # The other camera still establishes eligibility, even for one-view inference.
+                if camera_filter and camera_filter not in (ego, exo):
+                    continue
                 shared = sorted(left & right)
                 if shared:
                     pairs.append({"ego": ego, "exo": exo, "shared_frames": shared})
@@ -69,6 +72,9 @@ def plan(settings):
 
     data = settings["dataset"]
     selection = settings["selection"]
+    camera = settings.get("camera")
+    if camera is not None and not isinstance(camera, str):
+        raise ValueError("Specify a single Ego-Exo4D camera name.")
     frames = settings.get("frames")
     if frames is not None and (
         not isinstance(frames, list)
@@ -92,18 +98,19 @@ def plan(settings):
         take = takes[uid]
         if take["take_name"] != name:
             raise ValueError(f"Take name mismatch for {uid}: {name!r}")
-        objects = list(_pairs(take, tracks, frames))
+        objects = list(_pairs(take, tracks, frames, camera))
         if objects:
             eligible[uid] = {"take_uid": uid, "take_name": name, "objects": objects}
         if requested and eligible.keys() == requested:
             break
+    context = f" for camera {camera!r}" if camera else ""
     if requested and requested - eligible.keys():
         failed = sorted(takes[uid]["take_name"] for uid in requested - eligible.keys())
         raise ValueError(
-            f"No object with a synchronized ego/exo mask in the selected span: {failed}"
+            f"No object with a synchronized ego/exo mask{context} in the selected span: {failed}"
         )
     if not eligible:
-        raise ValueError("No matching takes with synchronized ego/exo object masks.")
+        raise ValueError(f"No matching takes with synchronized ego/exo object masks{context}.")
     chosen = sorted(eligible)
     if selection["strategy"] == "random":
         if selection["count"] > len(chosen):
@@ -113,14 +120,18 @@ def plan(settings):
     for item in selected:
         take = takes[item["take_uid"]]
         for obj in item["objects"]:
-            cameras = {p[role] for p in obj["pairs"] for role in ("ego", "exo")}
-            obj["cameras"] = sorted(cameras)
+            obj["cameras"] = (
+                [camera]
+                if camera
+                else sorted({p[role] for p in obj["pairs"] for role in ("ego", "exo")})
+            )
         item["videos"] = {
             c: str(camera_video(root, take, c, require_file=False))
             for c in sorted({c for obj in item["objects"] for c in obj["cameras"]})
         }
     return {
         "selection": selection,
+        **({"camera": camera} if camera else {}),
         "frames": frames,
         "eligible_count": len(eligible),
         "missing_metadata": missing,

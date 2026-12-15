@@ -317,32 +317,40 @@ def test_posthoc_filter_rejects_missing_or_inconsistent_stats(saved_frame_batch,
 
 
 def test_posthoc_cli_exports_separate_reports_and_interval_decisions(saved_frame_batch, tmp_path):
-    script = Path(__file__).resolve().parents[1] / "evaluate_scores.py"
-    output = tmp_path / "reports"
-    result = subprocess.run(
+    root = tmp_path / "run"
+    root.mkdir()
+    predictions = root / "predictions"
+    predictions.mkdir()
+    for entry in ("short", "long", "batch.json"):
+        (saved_frame_batch / entry).rename(predictions / entry)
+    config = root / "config.json"
+    write_json(config, {"type": "propagation", "settings": {"evaluate": True}})
+    write_json(
+        root / "run.json", {"config_sha256": hashlib.sha256(config.read_bytes()).hexdigest()}
+    )
+    output = root / "evaluation"
+    subprocess.run(
         [
             sys.executable,
-            str(script),
-            str(saved_frame_batch),
+            "-m",
+            "ego_exo_matting",
+            "evaluate",
+            str(root),
             "--acceptance-threshold",
             "0.85",
-            "--output-dir",
-            str(output),
         ],
-        capture_output=True,
-        text=True,
         check=True,
     )
-    assert "Unfiltered scores" in result.stdout
-    assert "Filtered scores" in result.stdout
-    assert "Retained intervals: 1/3" in result.stdout
-    assert (output / "score_summary_threshold_0p85.json").is_file()
-    assert not (output / "score_summary.json").exists()
-    with (output / "object_scores_threshold_0p85.csv").open() as stream:
+    report = json.loads((output / "threshold_0.85.json").read_text())
+    assert report["retained_interval_count"] == 1
+    assert report["interval_count"] == 3
+    assert report["unfiltered_scores"] != report["scores"]
+    assert not (output / "summary.json").exists()
+    with (output / "object_scores_threshold_0.85.csv").open() as stream:
         rows = list(csv.DictReader(stream))
     assert len(rows) == 6
     assert all(row["j"] == "" for row in rows if row["sequence"] == "short")
-    with (output / "interval_decisions_threshold_0p85.csv").open() as stream:
+    with (output / "interval_decisions_threshold_0.85.csv").open() as stream:
         decisions = list(csv.DictReader(stream))
     assert len(decisions) == 3
     assert [row["accepted"] for row in decisions] == ["False", "False", "True"]

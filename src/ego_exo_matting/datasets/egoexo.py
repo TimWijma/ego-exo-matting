@@ -10,23 +10,6 @@ from PIL import Image
 from ..artifacts import write_json
 
 
-def load_tracks(takes_path: Path, annotations_path: Path, take_name: str) -> tuple[dict, dict]:
-    import ijson
-
-    with takes_path.open("rb") as stream:
-        takes = ijson.items(stream, "item")
-        take = next(
-            (item for item in takes if take_name in (item["take_uid"], item["take_name"])), None
-        )
-    if take is None:
-        raise ValueError(f"Take {take_name!r} is missing from {takes_path}.")
-    with annotations_path.open("rb") as stream:
-        tracks = next(ijson.items(stream, f"annotations.{take['take_uid']}.object_masks"), None)
-    if not tracks:
-        raise ValueError(f"Take {take['take_name']!r} has no object tracks in {annotations_path}.")
-    return take, tracks
-
-
 def camera_video(root: Path, take: dict, camera: str, *, require_file=True) -> Path:
     camera_id, _, stream_id = camera.partition("_")
     # The official Relations notebook maps the Aria 214-1 stream to the metadata's rgb key.

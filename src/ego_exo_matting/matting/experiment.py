@@ -1,47 +1,19 @@
 """Prepare sparse prompts, reuse propagation, and run interchangeable matte models."""
 
-import hashlib
 import json
 import os
 import subprocess
 import sys
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import quote
 
 import numpy as np
 from PIL import Image
 
-from ego_exo_matting.artifacts import sha256, write_json
-
-from ..artifacts import load_saved_mask_frames
+from ..artifacts import load_saved_mask_frames, sha256, write_json
 from .config import MattingExperimentConfig, load_propagation_settings
 from .outputs import prediction_root
-
-
-def resolve_run_directory(config: MattingExperimentConfig) -> MattingExperimentConfig:
-    """Give each sequence selection a stable run beneath the configured output root.
-
-    Older experiments stored directly at output_dir remain readable in place.
-    Research settings are still checked by load_prepared; changing a threshold
-    never silently starts or reuses an experiment under different settings.
-    """
-    base = config.output_dir
-    legacy = base / "experiment.json"
-    if legacy.is_file():
-        saved = json.loads(legacy.read_text())
-        if (
-            saved["config"]["sequence"] == config.raw["sequence"]
-            or tuple(item["name"] for item in saved["sequences"]) == config.sequences
-        ):
-            return config
-    if len(config.sequences) == 1:
-        label = quote(config.sequences[0], safe="").replace(".", "%2E")
-    else:
-        identity = json.dumps(config.sequences, separators=(",", ":")).encode()
-        digest = hashlib.sha256(identity).hexdigest()[:12]
-        label = f"selection_{len(config.sequences)}_{digest}"
-    return replace(config, output_dir=base / "runs" / label)
 
 
 def sequence_plan(sequence, anchor_fps: float) -> dict:
@@ -241,17 +213,15 @@ def propagate(config: MattingExperimentConfig, *, resume=False) -> None:
             [
                 sys.executable,
                 "-m",
-                "ego_exo_matting",
+                "ego_exo_matting.matting.propagation_worker",
                 *(["--resume"] if resume else []),
-                "--config",
                 str(path),
             ],
             path.parent / "propagation.log",
         )
 
 
-def _propagated_masks(sequence: dict) -> dict[int, str]:
-    root = Path(sequence["propagation_config"]).parent / "propagation"
+def propagated_masks(root: Path, sequence: dict) -> dict[int, str]:
     run, frames = load_saved_mask_frames(root)
     if run["data"]["sequence"] != sequence["name"] or run["data"]["anchors"] != sequence["anchors"]:
         raise ValueError(f"Propagation sequence or anchors changed: {root}")
@@ -269,8 +239,6 @@ def _propagated_masks(sequence: dict) -> dict[int, str]:
 
 def predict(config: MattingExperimentConfig, *, resume=False) -> None:
     manifest = load_prepared(config)
-    requests = config.output_dir / "requests"
-    requests.mkdir(exist_ok=True)
     sequences = []
     for sequence in manifest["sequences"]:
         sequences.append(
@@ -285,15 +253,32 @@ def predict(config: MattingExperimentConfig, *, resume=False) -> None:
                     "dense_gt": {
                         i: sequence["frames"][i]["binary_mask"] for i in sequence["covered_indices"]
                     },
-                    "sparse_propagated": _propagated_masks(sequence),
+                    "sparse_propagated": propagated_masks(
+                        Path(sequence["propagation_config"]).parent / "propagation", sequence
+                    ),
                 },
             }
         )
-    for model in config.models:
-        target = config.output_dir / "predictions" / model["id"]
+    predict_sequences(config.output_dir, config.models, config.seed, sequences, resume=resume)
+
+
+def predict_sequences(output, models, seed, sequences, *, resume, image_root=None):
+    """Keep transient RGB locations outside the request identity across Slurm attempts."""
+    requests = output / "requests"
+    requests.mkdir(parents=True, exist_ok=True)
+    base = image_root or Path()
+    arms = tuple(sequences[0]["masks"])
+    manifest = {
+        "sequences": [
+            {"key": s["key"], "name": s["name"], "covered_indices": sorted(s["masks"][arms[0]])}
+            for s in sequences
+        ]
+    }
+    for model in models:
+        target = output / "predictions" / model["id"]
         request = {
             "model": model,
-            "seed": config.seed,
+            "seed": seed,
             "sequences": sequences,
             "output_dir": str(target),
             "model_assets_sha256": {
@@ -305,7 +290,7 @@ def predict(config: MattingExperimentConfig, *, resume=False) -> None:
         path = requests / f"{model['id']}.json"
         # Include prompt/RGB hashes so cached predictions cannot outlive changed inputs.
         request["input_sha256"] = {
-            p: sha256(Path(p))
+            p: sha256(base / p)
             for item in sequences
             for p in [
                 *(f["image"] for f in item["frames"]),
@@ -320,7 +305,7 @@ def predict(config: MattingExperimentConfig, *, resume=False) -> None:
         if (target / "job.json").exists():
             job = json.loads((target / "job.json").read_text())
             if job["status"] == "completed":
-                prediction_root(config.output_dir, model, manifest)
+                prediction_root(output, model, manifest, arms=arms, image_root=base)
                 print(f"Reusing mattes: {model['id']}", flush=True)
                 continue
             if not resume:
@@ -332,6 +317,7 @@ def predict(config: MattingExperimentConfig, *, resume=False) -> None:
                 "-m",
                 "ego_exo_matting.matting.worker",
                 *(["--resume"] if resume else []),
+                *(["--image-root", str(image_root)] if image_root else []),
                 str(path),
             ],
             requests / f"{model['id']}.log",

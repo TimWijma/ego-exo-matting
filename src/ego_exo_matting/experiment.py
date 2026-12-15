@@ -2,7 +2,6 @@
 
 import json
 import random
-import shutil
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import perf_counter
@@ -12,7 +11,7 @@ import numpy as np
 from .artifacts import environment_info, read_json, sha256, write_csv, write_json
 from .checkpoints import commit_interval, frame_manifest, restore
 from .config import ExperimentConfig
-from .datasets import AnnotatedSequence, DAVISDataset, ManifestDataset
+from .datasets import AnnotatedSequence
 from .interpolation import InterpolationResult, interpolate_interval
 from .metrics import MaskScore, mean_score, score_mask
 from .models.base import PropagationModel
@@ -184,57 +183,23 @@ def _seed_random_generators(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _create_output_directory(config: ExperimentConfig, *, overwrite: bool, resume: bool) -> None:
+def _create_output_directory(config: ExperimentConfig, *, resume: bool) -> None:
     output = config.output_dir
-    exists = output.exists()
+    if not config.model.checkpoint.is_file():
+        raise FileNotFoundError(config.model.checkpoint)
     # A kill may occur between mkdir and publishing the first run metadata.
     if resume and output.is_dir() and not any(output.iterdir()):
         return
-    if overwrite:
-        configured = config.source.parent / config.raw["output_dir"]
-        if output.is_symlink() or (configured.is_symlink() and configured.resolve() == output):
-            raise ValueError(f"Cannot overwrite a symbolic link: {configured}")
-    if exists and not output.is_dir():
-        raise FileExistsError(f"Output path exists and is not a directory: {output}")
-    if exists and not overwrite:
-        raise FileExistsError(
-            f"Output already exists: {output}. Choose a fresh directory or use --overwrite."
-        )
-    if not config.model.checkpoint.is_file():
-        raise FileNotFoundError(config.model.checkpoint)
-
-    if exists:
-        target = output.resolve()
-        protected = [config.source, config.model.checkpoint, Path(__file__), Path.cwd()]
-        if isinstance(config.dataset, DAVISDataset):
-            root = config.dataset.root
-            protected.append(root)
-            for name in ("JPEGImages", "Annotations", "ImageSets"):
-                data_dir = (root / name).resolve()
-                if target.is_relative_to(data_dir):
-                    raise ValueError(f"Cannot overwrite a DAVIS data directory: {target}")
-                protected.append(data_dir)
-        elif isinstance(config.dataset, ManifestDataset):
-            protected.extend(config.dataset.input_paths())
-        for path in protected:
-            if path.is_relative_to(target) or path.resolve().is_relative_to(target):
-                raise ValueError(f"Cannot overwrite {target} because it contains {path}")
-        shutil.rmtree(output)
     output.mkdir(parents=True)
 
 
-def run_experiment(
-    config: ExperimentConfig, *, overwrite: bool = False, resume: bool = False
-) -> Path:
-    """Preserve the single-run layout, or resolve either list/'all' selector to a batch."""
-    if resume and overwrite:
-        raise ValueError("Cannot both resume and overwrite a run.")
+def run_experiment(config: ExperimentConfig, *, resume: bool = False) -> Path:
     if config.is_batch:
-        return _run_batch(config, overwrite=overwrite, resume=resume)
-    return _run_sequence(config, overwrite=overwrite, resume=resume)
+        return _run_batch(config, resume=resume)
+    return _run_sequence(config, resume=resume)
 
 
-def _run_batch(config: ExperimentConfig, *, overwrite: bool, resume: bool) -> Path:
+def _run_batch(config: ExperimentConfig, *, resume: bool) -> Path:
     run_started = perf_counter()
     print(
         "Validating selected videos, objects, and anchors before loading the model...", flush=True
@@ -268,7 +233,7 @@ def _run_batch(config: ExperimentConfig, *, overwrite: bool, resume: bool) -> Pa
             ):
                 raise ValueError(f"Missing completed run: {entry}")
     else:
-        _create_output_directory(config, overwrite=overwrite, resume=resume)
+        _create_output_directory(config, resume=resume)
     write_json(manifest_path, metadata)
     current = None
     try:
@@ -313,7 +278,6 @@ def _run_sequence(
     *,
     model: PropagationModel | None = None,
     prepared: _PreparedRun | None = None,
-    overwrite: bool = False,
     resume: bool = False,
 ) -> Path:
     run_started = perf_counter()
@@ -371,7 +335,7 @@ def _run_sequence(
                 read_json(config.output_dir / "environment.json").get("cuda_devices")
             )
     else:
-        _create_output_directory(config, overwrite=overwrite, resume=resume)
+        _create_output_directory(config, resume=resume)
     write_json(config.output_dir / "run.json", metadata)
     rows = []
     decisions = []

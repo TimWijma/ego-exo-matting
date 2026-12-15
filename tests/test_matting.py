@@ -1,6 +1,7 @@
 """Paired sample selection, leak prevention, metric definitions and model isolation."""
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,17 +14,18 @@ from ego_exo_matting.config import load_config as load_mask_config
 from ego_exo_matting.datasets.alpha import VideoMatteDataset, load_alpha
 from ego_exo_matting.experiment import run_experiment
 from ego_exo_matting.matting.base import MattePrediction
-from ego_exo_matting.matting.config import load_config
+from ego_exo_matting.matting.config import parse_config
 from ego_exo_matting.matting.evaluation import evaluate
 from ego_exo_matting.matting.experiment import (
     load_prepared,
     predict,
     preflight,
     prepare,
-    resolve_run_directory,
+    propagate,
 )
 from ego_exo_matting.matting.metrics import MattingMetricConfig, MattingMetrics
 from ego_exo_matting.matting.worker import run_worker
+from ego_exo_matting.settings import resolve
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -113,26 +115,23 @@ def alpha_experiment(tmp_path):
             )
         data["sequences"][name] = {"frames": frames}
     write_json(tmp_path / "alpha_manifest.json", data)
-    propagation = json.loads((ROOT / "configs/videomatte_propagation.json").read_text())
+    _, spec, _ = resolve(ROOT / "configs/experiments/videomatte.yaml", "local")
+    raw = spec["settings"]
+    propagation = raw["propagation_config"]
     checkpoint = tmp_path / "fake_checkpoint.pt"
     checkpoint.write_bytes(b"test backend only")
     propagation["model"].update(
         checkpoint=str(checkpoint), device="cpu", cache_image_features=False
     )
-    write_json(tmp_path / "propagation.json", propagation)
-    raw = json.loads((ROOT / "configs/videomatte_matting.json").read_text())
     raw.update(
         dataset={"type": "alpha_manifest", "path": "alpha_manifest.json"},
         sequence="all",
-        propagation_config="propagation.json",
         output_dir=str(tmp_path / "output"),
     )
     raw["models"] = [
         {"id": "model_a", "backend": "example:create_model", "python": "python", "options": {}}
     ]
-    path = tmp_path / "config.json"
-    write_json(path, raw)
-    return load_config(path)
+    return parse_config(tmp_path / "config.yaml", raw)
 
 
 def test_prepare_binarizes_without_gt_leak_and_excludes_anchors(alpha_experiment):
@@ -173,98 +172,64 @@ def test_resume_rejects_changed_inputs(alpha_experiment):
         load_prepared(alpha_experiment)
 
 
-def test_video_setting_can_change_without_regenerating_masks(alpha_experiment):
+def test_paired_propagation_worker_runs_generated_request(alpha_experiment, monkeypatch):
+    pytest.importorskip("torch")
+    base = alpha_experiment.source.parent
+    (base / "test_propagator.py").write_text("""
+from contextlib import contextmanager
+import numpy as np
+
+class Model:
+    def __init__(self, checkpoint, options):
+        assert checkpoint.read_bytes() == b"test backend only"
+
+    @contextmanager
+    def open(self, video):
+        yield self
+
+    def propagate(self, *, start, end, mask):
+        return {i: np.where(mask, 1, -1).astype(np.float32)
+                for i in range(min(start, end), max(start, end)+1)}
+""")
+    monkeypatch.setenv("PYTHONPATH", str(base) + os.pathsep + os.getenv("PYTHONPATH", ""))
+    raw = alpha_experiment.raw
+    raw["sequence"] = "static/clip"
+    raw["propagation_config"]["model"] = {
+        "backend": "test_propagator:Model",
+        "checkpoint": str(base / "fake_checkpoint.pt"),
+        "options": {},
+    }
+    config = parse_config(alpha_experiment.source, raw)
+    prepare(config)
+    propagate(config)
+    run = config.output_dir / "sequences/static%2Fclip/propagation"
+    assert json.loads((run / "run.json").read_text())["status"] == "completed"
+    assert len(list(run.glob("interval_*/checkpoint.json"))) == 2
+
+
+def test_video_settings_are_optional(alpha_experiment):
     config = alpha_experiment
     raw = {k: v for k, v in config.raw.items() if k != "video"}
-    write_json(config.source, raw)
-    old = load_config(config.source)
-    assert not old.video.enabled
-    prepare(old)
-    write_json(config.source, {**raw, "video": {"enabled": True}})
-    updated = load_config(config.source)
-    assert updated.video.enabled
-    assert load_prepared(updated)["status"] == "prepared"
+    assert not parse_config(config.source, raw).video.enabled
+    assert parse_config(config.source, {**raw, "video": {"enabled": True}}).video.enabled
 
 
-def _select(config, names):
-    return replace(config, sequences=tuple(names), raw={**config.raw, "sequence": list(names)})
-
-
-def test_sequence_changes_select_new_runs_and_preserve_legacy_results(alpha_experiment):
-    first = _select(alpha_experiment, ["static/clip"])
-    prepare(first)  # Simulate the original layout directly in output_dir.
-    original = {p: sha256(p) for p in first.output_dir.rglob("*") if p.is_file()}
-    assert resolve_run_directory(first).output_dir == first.output_dir
-
-    second = _select(alpha_experiment, ["motion/clip"])
-    resolved = resolve_run_directory(second)
-    assert resolved.output_dir == first.output_dir / "runs" / "motion%2Fclip"
-    assert not resolved.output_dir.exists()
-    prepare(resolved)
-    assert load_prepared(resolved)["sequences"][0]["name"] == "motion/clip"
-    assert resolve_run_directory(second).output_dir == resolved.output_dir
-    assert resolve_run_directory(first).output_dir == first.output_dir
-    assert {p: sha256(p) for p in original} == original
-
-
-def test_fresh_output_root_uses_stable_selection_directories(alpha_experiment):
-    first = _select(alpha_experiment, ["static/clip"])
-    selected = resolve_run_directory(first)
-    assert selected.output_dir == first.output_dir / "runs" / "static%2Fclip"
-    prepare(selected)
-    assert resolve_run_directory(first).output_dir == selected.output_dir
-    assert load_prepared(resolve_run_directory(first))["status"] == "prepared"
-
-    batch = resolve_run_directory(alpha_experiment)
-    assert batch.output_dir.name.startswith("selection_2_")
-    assert batch.output_dir != selected.output_dir
-    prepare(batch)
-    assert load_prepared(batch)["status"] == "prepared"
-    explicit = _select(alpha_experiment, alpha_experiment.sequences)
-    assert resolve_run_directory(explicit).output_dir == batch.output_dir
-    assert load_prepared(resolve_run_directory(explicit))["status"] == "prepared"
-    reverse = _select(alpha_experiment, reversed(alpha_experiment.sequences))
-    assert resolve_run_directory(reverse).output_dir != batch.output_dir
-
-
-def test_run_selection_keeps_methodology_and_failed_run_checks(alpha_experiment):
-    first = _select(alpha_experiment, ["static/clip"])
-    selected = resolve_run_directory(first)
-    prepare(selected)
-    changed = replace(first, raw={**first.raw, "binary_threshold": 0.7}, binary_threshold=0.7)
-    assert resolve_run_directory(changed).output_dir == selected.output_dir
-    with pytest.raises(ValueError, match="config changed"):
-        load_prepared(resolve_run_directory(changed))
-
-    # A legacy failed preparation must not be bypassed by selecting a new folder.
-    path = first.output_dir / "experiment.json"
-    write_json(path, {"status": "failed", "config": first.raw, "sequences": []})
-    failed = resolve_run_directory(first)
-    assert failed.output_dir == first.output_dir
-    with pytest.raises(ValueError, match="failed"):
-        load_prepared(failed)
-
-
-def test_cli_resolves_same_directory_for_preparation_and_later_stages(
-    alpha_experiment, monkeypatch, capsys
-):
-    from ego_exo_matting.matting.cli import main
-
-    monkeypatch.setattr("ego_exo_matting.matting.cli.load_config", lambda path: alpha_experiment)
-    monkeypatch.setattr(
-        "sys.argv", ["matting_experiment.py", "--config", "unused", "--stage", "prepare"]
-    )
-    main()
-    resolved = resolve_run_directory(alpha_experiment)
-    assert (resolved.output_dir / "experiment.json").is_file()
-    calls = []
-    monkeypatch.setattr("ego_exo_matting.matting.cli.export_experiment_videos", calls.append)
-    monkeypatch.setattr(
-        "sys.argv", ["matting_experiment.py", "--config", "unused", "--stage", "videos"]
-    )
-    main()
-    assert calls[0].output_dir == resolved.output_dir
-    assert str(resolved.output_dir) in capsys.readouterr().out
+@pytest.mark.parametrize("change", ["sequence", "order", "threshold", "failed"])
+def test_prepared_run_rejects_changes(alpha_experiment, change):
+    config = alpha_experiment
+    prepare(config)
+    if change == "failed":
+        path = config.output_dir / "experiment.json"
+        write_json(path, {**json.loads(path.read_text()), "status": "failed"})
+    else:
+        update = {
+            "sequence": {"sequence": ["static/clip"]},
+            "order": {"sequence": list(reversed(config.sequences))},
+            "threshold": {"binary_threshold": 0.7},
+        }[change]
+        config = parse_config(config.source, {**config.raw, **update})
+    with pytest.raises(ValueError, match="failed|changed"):
+        load_prepared(config)
 
 
 class SeedPropagator:
@@ -411,7 +376,6 @@ def test_common_matting_cli_restarts_interrupted_arm(alpha_experiment, monkeypat
     base = alpha_experiment.source.parent
     raw = dict(alpha_experiment.raw)
     raw.pop("output_dir")
-    raw["propagation_config"] = json.loads((base / "propagation.json").read_text())
     spec = {"name": "paired", "type": "matting", "run_id": "test", "settings": raw}
     path = base / "config.yaml"
     write_json(path, spec)

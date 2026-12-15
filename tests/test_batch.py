@@ -7,9 +7,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 from PIL import Image
 
-from ego_exo_matting.cli import main
+from ego_exo_matting.commands import main
 from ego_exo_matting.config import load_config
 from ego_exo_matting.experiment import prepare_batch, run_experiment
 
@@ -209,6 +210,18 @@ def test_invalid_object_selections_fail_early(batch_config_path, selection):
         update_config(batch_config_path, object_id=selection)
 
 
+def batch_cli(path):
+    raw = json.loads(path.read_text())
+    raw.pop("output_dir")
+    config = path.with_suffix(".yaml")
+    config.write_text(
+        yaml.safe_dump({"name": "batch", "type": "propagation", "run_id": "test", "settings": raw})
+    )
+    env = path.parent / "env.yaml"
+    env.write_text("outputs: out\nscratch: work\n")
+    return ["run", str(config), "--env", str(env)], path.parent / "out/batch/test"
+
+
 def test_dry_run_needs_no_torch_or_sam2_and_creates_no_outputs(
     batch_config_path, monkeypatch, capsys
 ):
@@ -219,11 +232,10 @@ def test_dry_run_needs_no_torch_or_sam2_and_creates_no_outputs(
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", checked_import)
-    monkeypatch.setattr(
-        "sys.argv", ["ego-exo-interpolate", "--config", str(batch_config_path), "--dry-run"]
-    )
-    main()
-    info = json.loads(capsys.readouterr().out)
+    args, root = batch_cli(batch_config_path)
+    main([*args, "--dry-run"])
+    info = json.loads(capsys.readouterr().out)["plan"]
+    assert not root.exists()
     assert info["run_count"] == 3
     assert not Path(info["output_dir"]).exists()
 
@@ -340,35 +352,29 @@ def test_single_sequence_and_integer_keep_the_original_layout(batch_config_path,
 
 
 @pytest.mark.parametrize("object_id, metadata", [(2, "run.json"), ("all", "batch.json")])
-def test_cli_overwrite_replaces_the_whole_output(
-    batch_config_path, backend, monkeypatch, object_id, metadata
-):
-    config = update_config(batch_config_path, sequence="first", object_id=object_id)
-    argv = ["ego-exo-interpolate", "--config", str(batch_config_path)]
-    monkeypatch.setattr("sys.argv", argv)
-    main()
-    stale = config.output_dir / "mask_overlay.mp4"
+def test_cli_overwrite_replaces_the_whole_output(batch_config_path, backend, object_id, metadata):
+    update_config(batch_config_path, sequence="first", object_id=object_id)
+    args, root = batch_cli(batch_config_path)
+    main(args)
+    stale = root / "predictions/mask_overlay.mp4"
     stale.write_bytes(b"old preview")
     with pytest.raises(FileExistsError, match="--overwrite"):
-        main()
-
-    monkeypatch.setattr("sys.argv", [*argv, "--overwrite", "--dry-run"])
-    main()
+        main(args)
+    main([*args, "--overwrite", "--dry-run"])
     assert stale.read_bytes() == b"old preview"
-
-    monkeypatch.setattr("sys.argv", [*argv, "--overwrite"])
-    main()
+    main([*args, "--overwrite"])
     assert not stale.exists()
-    assert json.loads((config.output_dir / metadata).read_text())["status"] == "completed"
+    assert json.loads((root / "predictions" / metadata).read_text())["status"] == "completed"
 
 
 @pytest.mark.parametrize("via_symlink", [False, True])
 def test_overwrite_protects_manifest_inputs_and_symlink_targets(
     batch_config_path, backend, via_symlink
 ):
-    config = update_config(batch_config_path, sequence="first", object_id=2)
-    config.output_dir.mkdir()
-    target = config.output_dir / "second_0.png"
+    update_config(batch_config_path, sequence="first", object_id=2)
+    args, root = batch_cli(batch_config_path)
+    main(args)
+    target = root / "second_0.png"
     image = batch_config_path.parent / target.name
     if via_symlink:
         target.symlink_to(image)
@@ -376,18 +382,15 @@ def test_overwrite_protects_manifest_inputs_and_symlink_targets(
         image.rename(target)
     manifest_path = batch_config_path.parent / "data.json"
     manifest = json.loads(manifest_path.read_text())
-    manifest["sequences"]["second"]["frames"][0]["image"] = f"results/{target.name}"
+    manifest["sequences"]["second"]["frames"][0]["image"] = str(target)
     manifest_path.write_text(json.dumps(manifest))
-
-    with pytest.raises(ValueError, match="because it contains"):
-        run_experiment(load_config(batch_config_path), overwrite=True)
+    with pytest.raises(ValueError, match="containing an input"):
+        main([*args, "--overwrite"])
     assert target.is_file()
-
-    link = batch_config_path.parent / "link"
-    link.symlink_to(config.output_dir, target_is_directory=True)
-    config = update_config(batch_config_path, output_dir=link.name)
+    link = root.parent / "link"
+    link.symlink_to(root, target_is_directory=True)
     with pytest.raises(ValueError, match="symbolic link"):
-        run_experiment(config, overwrite=True)
+        main([*args, "--run-id", "link", "--overwrite"])
     assert target.is_file()
 
 

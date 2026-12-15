@@ -20,7 +20,7 @@ def _means(rows):
     return {metric: float(np.mean([row[metric] for row in rows])) for metric in METRICS}
 
 
-def evaluate(config: MattingExperimentConfig, *, output: Path | None = None) -> dict:
+def evaluate(config: MattingExperimentConfig) -> dict:
     manifest = load_prepared(config)
     scorer = MattingMetrics(config.metrics)
     rows = []
@@ -97,7 +97,7 @@ def evaluate(config: MattingExperimentConfig, *, output: Path | None = None) -> 
         "aggregates": aggregates,
         "sequences": per_sequence,
     }
-    output = output or config.output_dir / "matting_scores"
+    output = config.output_dir / "evaluation"
     output.mkdir(exist_ok=True)
     for name, items in (("frame_scores.csv", rows), ("sequence_scores.csv", per_sequence)):
         write_csv(output / name, items)

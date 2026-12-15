@@ -5,6 +5,8 @@ import json
 import math
 from pathlib import Path
 
+from .artifacts import write_csv, write_json
+
 METHODS = ("forward", "backward", "fused")
 
 
@@ -258,7 +260,7 @@ def evaluate_scores(
         "source": str(root),
         "dataset": first_run["config"]["dataset"],
         "frame_selection": "retained" if retained_only else "all",
-        "score_scale": "0 to 1; console displays percentages",
+        "score_scale": "0 to 1",
         "video_count": len({name for name, _ in identities}),
         "object_count": len(objects),
         "objects_with_scores": sum(item["scored_frames"] > 0 for item in objects),
@@ -293,3 +295,31 @@ def evaluate_scores(
             unfiltered_scores=baseline,
         )
     return report
+
+
+def save_score_report(output: Path, name: str, report: dict) -> None:
+    """Keep per-object scores and post-hoc decisions alongside the JSON report."""
+    output.mkdir(exist_ok=True)
+    suffix = "" if name == "summary" else f"_{name}"
+    rows = []
+    for item in report["objects"]:
+        for method in METHODS:
+            score = item["metrics"][method] or {"j": None, "f": None, "jf": None}
+            rows.append(
+                {
+                    "sequence": item["sequence"],
+                    "object_id": item["object_id"],
+                    "method": method,
+                    **score,
+                    "all_frames": item["all_frames"],
+                    "retained_frames": item["retained_frames"],
+                    "scored_frames": item["scored_frames"],
+                    "coverage": item["coverage"],
+                    "run_dir": item["run_dir"],
+                }
+            )
+    write_csv(output / f"object_scores{suffix}.csv", rows)
+    if "filter" in report:
+        decisions = [row for item in report["objects"] for row in item["intervals"]]
+        write_csv(output / f"interval_decisions{suffix}.csv", decisions)
+    write_json(output / f"{name}.json", report)

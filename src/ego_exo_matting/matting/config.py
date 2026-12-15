@@ -1,6 +1,5 @@
 """Explicit settings for paired mask-source experiments; paths are config-relative."""
 
-import json
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -13,7 +12,28 @@ from ego_exo_matting.interpolation import InterpolationConfig
 from ego_exo_matting.models.factory import parse_model
 
 from .metrics import MattingMetricConfig
-from .video import VideoExportConfig
+
+
+@dataclass(frozen=True)
+class VideoExportConfig:
+    enabled: bool = False
+    encoder_preset: str = "veryfast"
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise ValueError("video.enabled must be a boolean.")
+        if self.encoder_preset not in {
+            "ultrafast",
+            "superfast",
+            "veryfast",
+            "faster",
+            "fast",
+            "medium",
+            "slow",
+            "slower",
+            "veryslow",
+        }:
+            raise ValueError("Unknown video.encoder_preset for x264.")
 
 
 @dataclass(frozen=True)
@@ -24,7 +44,7 @@ class MattingExperimentConfig:
     sequences: tuple[str, ...]
     binary_threshold: float
     anchor_fps: float
-    propagation_config: Path | dict
+    propagation_config: dict
     models: tuple[dict, ...]
     metrics: MattingMetricConfig
     seed: int
@@ -32,17 +52,14 @@ class MattingExperimentConfig:
     video: VideoExportConfig = VideoExportConfig()
 
 
-def load_propagation_settings(path: Path | dict) -> dict:
-    raw = path if isinstance(path, dict) else json.loads(path.read_text())
+def load_propagation_settings(raw: dict) -> dict:
     if set(raw) != {"model", "interpolation", "artifacts"}:
         raise ValueError("Propagation template requires only model/interpolation/artifacts.")
     model = dict(raw["model"])
     checkpoint = Path(model["checkpoint"])
-    if isinstance(path, dict) and not checkpoint.is_absolute():
+    if not checkpoint.is_absolute():
         raise ValueError("Inline propagation settings require a resolved checkpoint path.")
-    model["checkpoint"] = (
-        checkpoint if isinstance(path, dict) else (path.parent / checkpoint).resolve()
-    )
+    model["checkpoint"] = checkpoint
     interpolation = InterpolationConfig(**raw["interpolation"])
     if interpolation.acceptance_threshold is not None:
         raise ValueError("This paired protocol requires acceptance_threshold=null (no filtering).")
@@ -51,11 +68,6 @@ def load_propagation_settings(path: Path | dict) -> dict:
         "interpolation": asdict(interpolation),
         "artifacts": asdict(ArtifactConfig(**raw["artifacts"])),
     }
-
-
-def load_config(path: Path) -> MattingExperimentConfig:
-    path = path.resolve()
-    return parse_config(path, json.loads(path.read_text()))
 
 
 def parse_config(path: Path, raw: dict) -> MattingExperimentConfig:
@@ -111,12 +123,26 @@ def parse_config(path: Path, raw: dict) -> MattingExperimentConfig:
         raise ValueError("anchor_fps must be finite and positive.")
     if type(raw["seed"]) is not int or raw["seed"] < 0:
         raise ValueError("seed must be a nonnegative integer.")
-    propagation_path = raw["propagation_config"]
-    if not isinstance(propagation_path, dict):
-        propagation_path = (path.parent / propagation_path).resolve()
-    load_propagation_settings(propagation_path)
+    load_propagation_settings(raw["propagation_config"])
+    return MattingExperimentConfig(
+        path,
+        raw,
+        dataset,
+        tuple(names),
+        threshold,
+        anchor_fps,
+        raw["propagation_config"],
+        parse_models(path, raw["models"]),
+        MattingMetricConfig(**raw["metrics"]),
+        raw["seed"],
+        (path.parent / raw["output_dir"]).resolve(),
+        VideoExportConfig(**raw.get("video", {})),
+    )
+
+
+def parse_models(path: Path, entries: list[dict]) -> tuple[dict, ...]:
     models = []
-    for model in raw["models"]:
+    for model in entries:
         if set(model) != {"id", "backend", "python", "options"}:
             raise ValueError("Each matting model requires id/backend/python/options.")
         if not re.fullmatch(r"[A-Za-z0-9_-]+", model["id"]):
@@ -132,17 +158,4 @@ def parse_config(path: Path, raw: dict) -> MattingExperimentConfig:
         )
     if not models or len({model["id"] for model in models}) != len(models):
         raise ValueError("Specify at least one uniquely named matting model.")
-    return MattingExperimentConfig(
-        path,
-        raw,
-        dataset,
-        tuple(names),
-        threshold,
-        anchor_fps,
-        propagation_path,
-        tuple(models),
-        MattingMetricConfig(**raw["metrics"]),
-        raw["seed"],
-        (path.parent / raw["output_dir"]).resolve(),
-        VideoExportConfig(**raw.get("video", {})),
-    )
+    return tuple(models)
