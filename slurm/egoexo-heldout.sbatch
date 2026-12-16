@@ -1,8 +1,8 @@
 #!/bin/bash
 #SBATCH --job-name=egoexo-heldout
 #SBATCH --partition=main-gpu,dmb-gpu
-#SBATCH --output=eem-%j.log
-#SBATCH --error=eem-%j.err
+#SBATCH --output=logs/eem-%j.log
+#SBATCH --error=logs/eem-%j.err
 #SBATCH --gres=gpu:lovelace:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=64G
