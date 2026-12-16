@@ -2,7 +2,9 @@
 
 import csv
 import json
+import random
 import sqlite3
+from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 
@@ -18,13 +20,14 @@ from ..datasets.paired_tracks import selected_tracks
 from ..experiment import _seed_random_generators
 from ..interpolation import InterpolationConfig
 from ..models.factory import build_model, parse_model
-from .selection import plan, windows
+from ..models.sam2 import SAM2Config
+from .selection import CONFIGURATIONS, plan, windows
 from .statistics import describe, excluded_windows
-from .video import clips
+from .video import clips, rgb_clips
 
 
 def check(settings):
-    if set(settings) != {
+    required = {
         "dataset",
         "selection",
         "metadata_workers",
@@ -33,7 +36,9 @@ def check(settings):
         "seed",
         "output_dir",
         "artifacts",
-    }:
+    }
+    options = {"window_sampling", "fusion_confidence_only", "rgb_cache_frames"}
+    if not required <= settings.keys() or settings.keys() - required - options:
         raise ValueError("Unexpected or missing held-out experiment settings.")
     if settings["artifacts"] != {"logit_storage": "none"}:
         raise ValueError("Held-out evaluation requires logit_storage: none.")
@@ -50,13 +55,35 @@ def check(settings):
     if config.acceptance_threshold is not None or not config.allow_empty_anchors:
         raise ValueError("Use acceptance_threshold: null and allow_empty_anchors: true.")
     model = parse_model({**settings["model"], "checkpoint": Path(settings["model"]["checkpoint"])})
+    if type(settings.get("fusion_confidence_only", False)) is not bool:
+        raise ValueError("fusion_confidence_only must be boolean.")
+    sampling = settings.get("window_sampling")
+    if "window_sampling" in settings and (
+        not isinstance(sampling, dict)
+        or sampling.keys() != {"per_configuration", "seed"}
+        or type(sampling["per_configuration"]) is not int
+        or sampling["per_configuration"] <= 0
+        or type(sampling["seed"]) is not int
+    ):
+        raise ValueError("window_sampling needs a positive per_configuration and integer seed.")
+    cache_frames = settings.get("rgb_cache_frames", 0)
+    if type(cache_frames) is not int or cache_frames < 0:
+        raise ValueError("rgb_cache_frames must be a nonnegative integer.")
+    if cache_frames and (
+        not isinstance(model, SAM2Config)
+        or not model.offload_video_to_cpu
+        or not model.cache_image_features
+    ):
+        raise ValueError("RGB caching requires SAM 2 with CPU video offload and feature caching.")
     return config, model
 
 
-def check_videos(settings, manifest):
+def check_videos(settings, manifest, selected=None):
     base = Path(settings["dataset"]["root"])
     for item in manifest["takes"]:
-        for relative in item["videos"].values():
+        for camera, relative in item["videos"].items():
+            if selected is not None and (item["take_uid"], camera) not in selected:
+                continue
             path = base / relative
             if not path.is_file():
                 raise FileNotFoundError(f"Stage the selected frame-aligned video: {path}")
@@ -65,11 +92,17 @@ def check_videos(settings, manifest):
 def validate(settings, *, metadata_only):
     _, model = check(settings)
     manifest = plan(settings)
+    sample = (
+        sample_windows(manifest, settings["window_sampling"])
+        if "window_sampling" in settings
+        else None
+    )
+    selected = index_sample(sample)
     if not metadata_only:
-        check_videos(settings, manifest)
+        check_videos(settings, manifest, selected)
         if not model.checkpoint.is_file():
             raise FileNotFoundError(model.checkpoint)
-    return describe(manifest)
+    return describe(manifest, selected)
 
 
 def jobs_for(item, camera):
@@ -96,6 +129,38 @@ def jobs_for(item, camera):
     return sorted(jobs, key=lambda j: (j["start"], j["end"], j["object"]))
 
 
+def sample_windows(manifest, config):
+    strata = {key: [] for key in CONFIGURATIONS if key not in {"AVA", "AAA"}}
+    for item in manifest["takes"]:
+        for camera in item["videos"]:
+            for job in jobs_for(item, camera):
+                strata[job["configuration"]].append(job)
+    rng = random.Random(config["seed"])
+    count = config["per_configuration"]
+    sampled = []
+    for key, jobs in strata.items():
+        jobs.sort(key=lambda j: (j["take_uid"], j["camera"], j["object"], j["target"]))
+        if len(jobs) < count:
+            raise ValueError(
+                f"{key} has {len(jobs)} eligible windows, fewer than the requested {count}."
+            )
+        sampled.extend(rng.sample(jobs, count))
+    return dict(
+        settings=config,
+        population_counts={key: len(jobs) for key, jobs in strata.items()},
+        windows=sampled,
+    )
+
+
+def index_sample(sample):
+    if sample is None:
+        return None
+    selected = defaultdict(set)
+    for job in sample["windows"]:
+        selected[job["take_uid"], job["camera"]].add((job["object"], job["target"]))
+    return selected
+
+
 def progress(root):
     path = root / "statistics.json"
     if not path.exists():
@@ -117,10 +182,10 @@ def freeze(path, value):
         write_json(path, value)
 
 
-def infer(root, settings, manifest, config, model_config):
+def infer(root, settings, manifest, config, model_config, selected=None):
     from .evaluation import evaluate_window
 
-    check_videos(settings, manifest)
+    check_videos(settings, manifest, selected)
     _seed_random_generators(settings["seed"])
     environment = environment_info(adapter=getattr(model_config, "backend", None))
     print(f"CUDA devices: {environment.pop('cuda_devices')}", flush=True)
@@ -135,6 +200,9 @@ def infer(root, settings, manifest, config, model_config):
         for item, _, tracks in selected_tracks(settings, manifest):
             uid = item["take_uid"]
             for camera, relative in item["videos"].items():
+                key = uid, camera
+                if selected is not None and key not in selected:
+                    continue
                 video = Path(settings["dataset"]["root"]) / relative
                 digest = sha256(video)
                 with db:
@@ -150,6 +218,8 @@ def infer(root, settings, manifest, config, model_config):
                     )
                 )
                 planned = jobs_for(item, camera)
+                if selected is not None:
+                    planned = [j for j in planned if (j["object"], j["target"]) in selected[key]]
                 if done - {(j["object"], j["target"]) for j in planned}:
                     raise ValueError(f"Unexpected saved targets for {video}")
                 jobs = [j for j in planned if (j["object"], j["target"]) not in done]
@@ -158,10 +228,23 @@ def infer(root, settings, manifest, config, model_config):
                     model = build_model(model_config)
                 if not jobs:
                     continue
-                for job, clip in clips(video, jobs):
+                cache_frames = settings.get("rgb_cache_frames", 0)
+                decoded = (
+                    rgb_clips(video, jobs, model.prepare_rgb, cache_frames)
+                    if cache_frames
+                    else clips(video, jobs)
+                )
+                for job, clip in decoded:
                     obj = job["object"]
                     try:
-                        rows = evaluate_window(job, clip, tracks[obj][camera], model, config)
+                        rows = evaluate_window(
+                            job,
+                            clip,
+                            tracks[obj][camera],
+                            model,
+                            config,
+                            fusion_confidence_only=settings.get("fusion_confidence_only", False),
+                        )
                     except Exception as error:
                         raise RuntimeError(f"Failed held-out window {job}: {error}") from error
                     with db:
@@ -179,7 +262,12 @@ def run(root, settings, stage, *, statistics_only):
     if not snapshot.exists():
         write_json(snapshot, manifest)
     freeze(root / "selection_sha256.json", {"selection": sha256(snapshot)})
-    stats = describe(manifest)
+    sample = None
+    if "window_sampling" in settings:
+        sample = sample_windows(manifest, settings["window_sampling"])
+        freeze(root / "window_sample.json", sample)
+    selected = index_sample(sample)
+    stats = describe(manifest, selected)
     write_json(root / "statistics.json", stats)
     write_csv(
         root / "excluded.csv",
@@ -207,29 +295,33 @@ def run(root, settings, stage, *, statistics_only):
     if not stats["overall"]["eligible_intervals"]:
         raise ValueError("No eligible held-out windows.")
     stage("propagate")
-    infer(root, settings, manifest, config, model)
+    infer(root, settings, manifest, config, model, selected)
     stage("evaluate")
     report(root)
 
 
-def report(root):
+def report(root, *, partial=False):
     from .evaluation import aggregate
 
     counts = progress(root)
-    if not counts.get("committed") or counts["committed"] != counts["eligible"]:
+    if not counts.get("committed") or (not partial and counts["committed"] != counts["eligible"]):
         raise ValueError(f"Cannot summarize incomplete held-out results: {counts}")
     directory = root / "evaluation"
+    prefix = "partial_" if partial else ""
+    query = "SELECT rows FROM results ORDER BY uid,camera,object,target"
+    if partial:
+        with closing(sqlite3.connect(root / "windows.sqlite")) as db:
+            snapshot = db.execute(query).fetchall()
+        counts["committed"] = len(snapshot)
     with (
         closing(sqlite3.connect(root / "windows.sqlite")) as db,
-        atomic_file(directory / "samples.csv") as path,
+        atomic_file(directory / f"{prefix}samples.csv") as path,
         path.open("w", newline="") as stream,
     ):
 
         def rows():
             writer = None
-            for (record,) in db.execute(
-                "SELECT rows FROM results ORDER BY uid,camera,object,target"
-            ):
+            for (record,) in snapshot if partial else db.execute(query):
                 for row in json.loads(record):
                     if writer is None:
                         writer = csv.DictWriter(stream, fieldnames=list(row))
@@ -238,6 +330,8 @@ def report(root):
                     yield row
 
         summary = list(aggregate(rows()))
-    write_csv(directory / "summary.csv", summary)
-    write_json(directory / "summary.json", summary)
+    write_csv(directory / f"{prefix}summary.csv", summary)
+    write_json(
+        directory / f"{prefix}summary.json", {**counts, "metrics": summary} if partial else summary
+    )
     print(f"Scored {counts['committed']} windows. Reports in {directory}.", flush=True)

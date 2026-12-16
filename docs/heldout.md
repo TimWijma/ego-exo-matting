@@ -163,3 +163,35 @@ Overlapping windows share RGB frames and may reuse a target as a neighboring
 window's endpoint. They are separate inference sessions, but their errors
 can be correlated. The withheld gaps span two annotation intervals, which
 is longer than propagation between adjacent annotations during generation.
+
+## Sampled run
+
+Submit the 6,000-window run from the repository root.
+
+```bash
+sbatch slurm/egoexo-heldout-sampled.sbatch
+eem status outputs/egoexo_heldout/stratified_windows_6000
+```
+
+The [sampled configuration](../configs/experiments/egoexo_heldout_sampled.yaml)
+draws 1,000 windows without replacement from each of the six eligible
+visibility configurations, pooled across the same 100-take selection protocol.
+The saved `window_sample.json` contains the exact sample and the population
+count for each stratum. Overall averages describe the balanced sample. Use
+per-configuration results when comparing to a run with natural prevalence.
+
+All four methods are scored. The two fusion methods also retain reconstruction
+confidence. The SAM 2 adapter decodes and preprocesses RGB in memory and keeps
+a bounded per-video GPU cache of image encoder features across passes and
+objects. Each pass resets SAM 2 tracking state.
+
+To export results during a run or after a job timeout, use
+
+```bash
+eem evaluate outputs/egoexo_heldout/stratified_windows_6000 --partial
+```
+
+This writes `partial_*` reports under `evaluation/` and includes the count of
+committed windows. Those windows follow video processing order and may have
+uneven coverage across configurations. Resubmit the same job after a timeout
+to continue from the last committed window.

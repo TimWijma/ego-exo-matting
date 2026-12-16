@@ -1,17 +1,59 @@
 """Thin adapter over the official SAM 2 video predictor, imported only when needed."""
 
 import warnings
+from collections import OrderedDict
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
 from ego_exo_matting.datasets import Video
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+
+@dataclass(frozen=True, eq=False)
+class RGBFrame:
+    id: str
+    timestamp: float
+    shape: tuple[int, int]
+    image: "Tensor"
+
+
+@dataclass(frozen=True)
+class RGBClip:
+    source: Path
+    frames: tuple[RGBFrame, ...]
+    cache_frames: int
+
+    @property
+    def shape(self):
+        return self.frames[0].shape
+
+
+# Match the pinned SAM 2 PNG/JPEG loader's float32 normalization on CPU.
+_rgb_values = (np.arange(256) / 255.0).astype(np.float32)
+_RGB_NORMALIZED = (
+    _rgb_values - np.array([0.485, 0.456, 0.406], dtype=np.float32)[:, None]
+) / np.array([0.229, 0.224, 0.225], dtype=np.float32)[:, None]
+
+
+def prepare_rgb(rgb, image_size):
+    import torch
+
+    resized = np.asarray(
+        Image.fromarray(np.ascontiguousarray(rgb)).resize((image_size, image_size))
+    )
+    return torch.from_numpy(
+        np.stack([_RGB_NORMALIZED[channel, resized[..., channel]] for channel in range(3)])
+    )
 
 
 @dataclass(frozen=True)
@@ -77,21 +119,34 @@ class SAM2Propagator:
             hydra_overrides_extra=overrides,
         )
 
+    def prepare_rgb(self, rgb):
+        return prepare_rgb(rgb, self.predictor.image_size)
+
     @contextmanager
-    def open(self, video: Video) -> Iterator["_SAM2Session"]:
+    def open(self, video: Video | RGBClip) -> Iterator["_SAM2Session"]:
         import torch
 
-        # Numeric filenames satisfy the official loader. Symlinks preserve original bytes,
-        # including PNG inputs, which Pillow recognizes by content without recompression.
-        with TemporaryDirectory(prefix="ego_exo_sam2_") as directory:
-            shape = video.shape
-            for index, frame in enumerate(video.frames):
-                with Image.open(frame.image_path) as image:
-                    if (image.height, image.width) != shape:
-                        raise ValueError(
-                            "All frames in a propagation clip must share a resolution."
-                        )
-                (Path(directory) / f"{index:08d}.jpg").symlink_to(frame.image_path.resolve())
+        shape = video.shape
+        with ExitStack() as stack:
+            if isinstance(video, RGBClip):
+                timestamps = [frame.timestamp for frame in video.frames]
+                if not np.isfinite(timestamps).all() or np.any(np.diff(timestamps) <= 0):
+                    raise ValueError("RGB clip timestamps must be finite and strictly increasing.")
+                if any(frame.shape != shape for frame in video.frames):
+                    raise ValueError("All frames in a propagation clip must share a resolution.")
+                if getattr(self, "_rgb_source", None) != video.source:
+                    self._rgb_source = video.source
+                    self._rgb_features = OrderedDict()
+            else:
+                # The official loader expects numeric JPEG names and reads PNG by content.
+                directory = stack.enter_context(TemporaryDirectory(prefix="ego_exo_sam2_"))
+                for index, frame in enumerate(video.frames):
+                    with Image.open(frame.image_path) as image:
+                        if (image.height, image.width) != shape:
+                            raise ValueError(
+                                "All frames in a propagation clip must share a resolution."
+                            )
+                    (Path(directory) / f"{index:08d}.jpg").symlink_to(frame.image_path.resolve())
             precision_context = (
                 torch.autocast("cuda", dtype=torch.bfloat16)
                 if self.config.precision == "bfloat16"
@@ -99,18 +154,21 @@ class SAM2Propagator:
             )
             with warnings.catch_warnings(), torch.inference_mode(), precision_context:
                 if self.config.postprocessing:
-                    # The upstream function otherwise warns and returns unprocessed logits
-                    # when its CUDA kernel fails. Make that a failed run instead.
                     warnings.filterwarnings(
                         "error",
                         message=r"(?s).*Skipping the post-processing step due to the error above.*",
                         category=UserWarning,
                     )
-                state = self.predictor.init_state(
-                    video_path=directory,
-                    offload_video_to_cpu=self.config.offload_video_to_cpu,
-                    offload_state_to_cpu=self.config.offload_state_to_cpu,
-                )
+                if isinstance(video, RGBClip):
+                    state = self.predictor.init_rgb_state(
+                        video, self.config.offload_state_to_cpu, self._rgb_features
+                    )
+                else:
+                    state = self.predictor.init_state(
+                        video_path=directory,
+                        offload_video_to_cpu=self.config.offload_video_to_cpu,
+                        offload_state_to_cpu=self.config.offload_state_to_cpu,
+                    )
                 try:
                     yield _SAM2Session(self.predictor, state, shape)
                 finally:

@@ -1,0 +1,21 @@
+name: egoexo_heldout
+type: egoexo_heldout
+run_id: stratified_windows_6000
+settings:
+  dataset: {include: ../datasets/egoexo.yaml}
+  selection:
+    strategy: stratified
+    count: 100
+    seed: 0
+  window_sampling:
+    per_configuration: 1000
+    seed: 0
+  fusion_confidence_only: true
+  metadata_workers: 4
+  model:
+    include: ../models/sam2_tiny.yaml
+    offload_state_to_cpu: true
+  rgb_cache_frames: 96
+  interpolation: {include: ../methods/bidirectional.yaml}
+  artifacts: {logit_storage: none}
+  seed: 0

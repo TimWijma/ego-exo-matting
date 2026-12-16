@@ -5,16 +5,18 @@ from collections import Counter, defaultdict
 from .selection import CONFIGURATIONS, windows
 
 
-def describe(plan):
-    return {role: _describe(plan["takes"], role) for role in ("overall", "ego", "exo")}
+def describe(plan, selected=None):
+    return {role: _describe(plan["takes"], role, selected) for role in ("overall", "ego", "exo")}
 
 
-def _describe(takes, role):
+def _describe(takes, role, selected):
     videos, objects, contributing, frames, tracks = set(), set(), set(), set(), set()
     annotations, configurations, exclusions, rates = Counter(), Counter(), Counter(), Counter()
     scenarios = defaultdict(Counter)
     tasks = defaultdict(Counter)
+    evaluation_configurations = Counter()
     pairs = 0
+    unsampled = 0
     for take in takes:
         uid = take["take_uid"]
         scenario = scenarios[take["scenario"]]
@@ -36,6 +38,12 @@ def _describe(takes, role):
                     if w["exclusion"]:
                         exclusions[w["exclusion"]] += 1
                         continue
+                    if selected is not None and (obj["object"], w["target"]) not in selected.get(
+                        (uid, camera), ()
+                    ):
+                        unsampled += 1
+                        continue
+                    evaluation_configurations[key] += 1
                     targets.add(w["target"])
                     frames.add((uid, camera, w["target"]))
                     rates[str(track["annotation_fps"])] += 1
@@ -54,7 +62,7 @@ def _describe(takes, role):
         scenario["contributing_takes"] += int(uid in contributing)
     known = sum(configurations.values())
     samples = sum(rates.values())
-    eligible = {k: configurations[k] for k in CONFIGURATIONS if k not in ("AAA", "AVA")}
+    eligible = {k: evaluation_configurations[k] for k in CONFIGURATIONS if k not in ("AAA", "AVA")}
     return {
         "sampled_takes": len(takes),
         "contributing_takes": len(contributing),
@@ -63,7 +71,12 @@ def _describe(takes, role):
         "object_camera_tracks": len(tracks),
         "scheduled_anchors": sum(annotations.values()),
         "annotations": {k: annotations[k] for k in "VAU"},
-        "candidate_intervals": samples + sum(exclusions.values()),
+        "candidate_intervals": samples + unsampled + sum(exclusions.values()),
+        **(
+            {"eligible_unsampled": unsampled, "evaluation_configurations": eligible}
+            if selected is not None
+            else {}
+        ),
         "eligible_intervals": samples,
         "withheld_object_frames": samples,
         "withheld_visible": sum(n for k, n in eligible.items() if k[1] == "V"),

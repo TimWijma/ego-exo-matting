@@ -237,7 +237,9 @@ def test_cli_statistics_resume_and_reaggregate(tmp_path, monkeypatch, video):
                 "include": str(experiment_yaml),
                 "settings": {
                     "dataset": {
-                        "include": str(experiment_yaml.parent.parent / "datasets/egoexo.yaml")
+                        "type": "egoexo",
+                        "root": str(data),
+                        "annotations": str(data / "annotations/relations_train.json"),
                     },
                     "selection": dict(strategy="stratified", count=1, seed=5),
                     "metadata_workers": 1,
@@ -275,6 +277,10 @@ def test_cli_statistics_resume_and_reaggregate(tmp_path, monkeypatch, video):
     with pytest.raises(RuntimeError, match="Failed held-out window"):
         main(["run", *args, "--resume"])
     assert status(root)["committed"] == 1
+    main(["evaluate", str(root), "--partial"])
+    partial = read_json(root / "evaluation/partial_summary.json")
+    assert partial["committed"] == 1 and partial["eligible"] == 4
+    assert not (root / "evaluation/summary.json").exists()
     model = ScriptedModel([1] * 12)
     main(["run", *args, "--resume"])
     assert len(model.calls) == 12
@@ -325,3 +331,57 @@ def test_no_label_can_turn_an_unscheduled_frame_into_absence():
 
     with pytest.raises(ValueError, match="Unscheduled"):
         load_label({"annotated_frames": [0, 3], "annotation": {}}, 1, "A", (12, 16))
+
+
+def test_stratified_window_selection_and_counts():
+    tracks = {
+        key: {
+            "object": key,
+            "pairs": [],
+            "cameras": {
+                "camera": dict(
+                    frames=[0, 3, 6, 9], states=key + key[-1], role="ego", annotation_fps=1
+                ),
+            },
+        }
+        for key in CONFIGURATIONS
+    }
+    manifest = {
+        "takes": [
+            dict(
+                take_uid="uid",
+                take_name="take",
+                scenario="s",
+                parent_task="t",
+                videos={"camera": "video"},
+                objects=list(tracks.values()),
+            )
+        ]
+    }
+    settings = dict(per_configuration=1, seed=2)
+    sample = experiment.sample_windows(manifest, settings)
+    assert len(sample["windows"]) == 6
+    assert {job["configuration"] for job in sample["windows"]} == set(CONFIGURATIONS) - {
+        "AAA",
+        "AVA",
+    }
+    manifest["takes"][0]["objects"].reverse()
+    assert experiment.sample_windows(manifest, settings) == sample
+    summary = describe(manifest, experiment.index_sample(sample))["overall"]
+    assert summary["eligible_intervals"] == 6
+    assert summary["eligible_unsampled"] + summary["excluded_intervals"] + 6 == 16
+
+
+def test_fusion_only_confidence_uses_one_prompt_for_identical_fusion(
+    video,
+    interpolation_config,
+):
+    mask = ObjectMask(np.ones(video.shape, bool), np.zeros(video.shape, bool))
+    model = ScriptedModel([1, -3, 1, 1])
+    out = evaluation.predictions(
+        video, mask, mask, 2, model, interpolation_config, fusion_confidence_only=True
+    )
+    assert [call[:2] for call in model.calls] == [(0, 2), (4, 2), (2, 0), (2, 4)]
+    assert out["forward"][0].any() and out["forward"][1] is None
+    assert not out["backward"][0].any() and out["backward"][1] is None
+    assert out["original"][1] == out["visibility_aware"][1] == 1

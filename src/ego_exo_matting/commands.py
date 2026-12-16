@@ -50,6 +50,7 @@ def main(argv=None):
     cmd = commands.add_parser("evaluate", help="Score saved predictions")
     cmd.add_argument("run", type=Path)
     cmd.add_argument("--retained-only", action="store_true")
+    cmd.add_argument("--partial", action="store_true", help="Export committed held-out windows")
     cmd.add_argument("--acceptance-threshold", type=float)
     cmd = commands.add_parser("render", help="Render saved predictions without inference")
     cmd.add_argument("run", type=Path)
@@ -117,6 +118,7 @@ def main(argv=None):
         runs.evaluate(
             args.run.resolve(),
             retained_only=args.retained_only,
+            partial=args.partial,
             acceptance_threshold=args.acceptance_threshold,
         )
     elif args.action == "render":

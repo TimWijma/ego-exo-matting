@@ -59,7 +59,7 @@ def test_egoexo_matting_cluster_profile(tmp_path, monkeypatch):
     assert root == tmp_path / "OUTPUT_ROOT/egoexo_matting/basketball"
     assert scratch == tmp_path / "SCRATCH_ROOT"
     settings = spec["settings"]
-    assert settings["dataset"]["root"] == str(tmp_path / "DATASET_ROOT/egoexo")
+    assert settings["dataset"]["root"] == str(tmp_path / "DATASET_ROOT/egoexo4d_raw")
     assert settings["frames"] == [30, 120]
     weights = tmp_path / "CHECKPOINT_ROOT"
     assert settings["model"]["checkpoint"] == str(weights / "sam2.1_hiera_tiny.pt")

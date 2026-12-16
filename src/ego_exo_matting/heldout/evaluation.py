@@ -10,7 +10,7 @@ from ..metrics import score_mask
 from .video import load_label
 
 
-def predictions(video, left, right, target, model, config):
+def predictions(video, left, right, target, model, config, *, fusion_confidence_only=False):
     """No Relations track, target state, GT or other window's session is accessible here."""
     last = len(video.frames) - 1
     indices = [target]
@@ -42,7 +42,9 @@ def predictions(video, left, right, target, model, config):
             prediction = confidence = None
             if logits is not None:
                 prediction = logits[0] > config.logit_threshold
-                if config.reconstruct:
+                if config.reconstruct and (
+                    not fusion_confidence_only or name in ("original", "visibility_aware")
+                ):
                     prompt = prediction
                     for previous, score in prompts:
                         if np.array_equal(previous, prompt):
@@ -58,7 +60,7 @@ def predictions(video, left, right, target, model, config):
     return outputs
 
 
-def evaluate_window(job, video, track, model, config):
+def evaluate_window(job, video, track, model, config, *, fusion_confidence_only=False):
     states = job["configuration"]
     offset = job["target"] - job["start"]
     if len(video.frames) != job["end"] - job["start"] + 1 or any(
@@ -67,7 +69,9 @@ def evaluate_window(job, video, track, model, config):
         raise ValueError("Source frame indices do not match the held-out window.")
     left = load_label(track, job["start"], states[0], video.shape)
     right = load_label(track, job["end"], states[2], video.shape)
-    outputs = predictions(video, left, right, offset, model, config)
+    outputs = predictions(
+        video, left, right, offset, model, config, fusion_confidence_only=fusion_confidence_only
+    )
     reference = load_label(track, job["target"], states[1], video.shape)
     rows = []
     scores = []

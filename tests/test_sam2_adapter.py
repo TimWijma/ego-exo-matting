@@ -106,3 +106,20 @@ def test_rgb_features_are_reused_without_caching_tracking_outputs(monkeypatch):
         assert state["tracking_outputs"] == {}
     assert encoder_calls == [0, 1, 2, 3, 4]
     assert set(state["cached_features"]) == set(range(5))
+
+
+def test_in_memory_rgb_preprocessing_matches_pinned_loader(tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("sam2")
+    from sam2.utils.misc import load_video_frames_from_jpg_images
+
+    from ego_exo_matting.models.sam2 import prepare_rgb
+
+    rng = np.random.default_rng(42)
+    rgb = rng.integers(0, 256, (83, 177, 3), dtype=np.uint8)
+    Image.fromarray(rgb).save(tmp_path / "0.jpg", format="PNG")
+    loaded, height, width = load_video_frames_from_jpg_images(
+        str(tmp_path), image_size=64, offload_video_to_cpu=True
+    )
+    assert (height, width) == rgb.shape[:2]
+    assert torch.equal(prepare_rgb(rgb, 64), loaded[0])

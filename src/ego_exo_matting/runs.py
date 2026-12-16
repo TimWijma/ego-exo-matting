@@ -273,14 +273,16 @@ def saved_config(root: Path):
     return read_json(path)
 
 
-def evaluate(root: Path, *, retained_only=False, acceptance_threshold=None):
+def evaluate(root: Path, *, retained_only=False, acceptance_threshold=None, partial=False):
     spec = saved_config(root)
+    if partial and spec["type"] != "egoexo_heldout":
+        raise ValueError("--partial is available for held-out experiments.")
     if spec["type"] == "egoexo_heldout":
         from .heldout.experiment import report
 
         if retained_only or acceptance_threshold is not None:
             raise ValueError("Held-out evaluation reports unfiltered predictions.")
-        report(root)
+        report(root, partial=partial)
     elif spec["type"] == "matting":
         if retained_only or acceptance_threshold is not None:
             raise ValueError("The paired matting protocol does not filter predictions.")
