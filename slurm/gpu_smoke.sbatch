@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=eem-smoke
 #SBATCH --partition=main-gpu,dmb-gpu
-#SBATCH --output=eem-smoke-%j.log
+#SBATCH --output=logs/eem-smoke-%j.log
 #SBATCH --gres=gpu:lovelace:1
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=16G
