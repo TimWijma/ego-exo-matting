@@ -12,6 +12,7 @@ from ego_exo_matting.interpolation import InterpolationConfig
 from ego_exo_matting.models.factory import parse_model
 
 from .metrics import MattingMetricConfig
+from .outputs import ARMS
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,41 @@ class VideoExportConfig:
 
 
 @dataclass(frozen=True)
+class MaskStudy:
+    dilation_iou: list[float]
+    erosion_iou: list[float]
+    cutout_fraction: list[float]
+    radii: str
+    cutout_sampling: str
+
+    def __post_init__(self):
+        if self.radii not in ("euclidean", "integer"):
+            raise ValueError("radii must be euclidean or integer.")
+        if self.cutout_sampling not in ("nested", "independent"):
+            raise ValueError("cutout_sampling must be nested or independent.")
+        for name in ("dilation_iou", "erosion_iou", "cutout_fraction"):
+            levels = getattr(self, name)
+            if (
+                not isinstance(levels, list)
+                or any(type(x) not in (int, float) or not 0 < x < 1 for x in levels)
+                or len(set(levels)) != len(levels)
+            ):
+                raise ValueError(f"{name} must list unique targets strictly between 0 and 1.")
+
+    @property
+    def arms(self):
+        return tuple(
+            f"{kind}_{level}"
+            for kind, levels in (
+                ("dilation", self.dilation_iou),
+                ("erosion", self.erosion_iou),
+                ("cutout", self.cutout_fraction),
+            )
+            for level in levels
+        )
+
+
+@dataclass(frozen=True)
 class MattingExperimentConfig:
     source: Path
     raw: dict
@@ -50,6 +86,11 @@ class MattingExperimentConfig:
     seed: int
     output_dir: Path
     video: VideoExportConfig = VideoExportConfig()
+    mask_study: MaskStudy | None = None
+
+    @property
+    def prediction_arms(self):
+        return (*ARMS, *self.mask_study.arms) if self.mask_study else ARMS
 
 
 def load_propagation_settings(raw: dict) -> dict:
@@ -83,8 +124,10 @@ def parse_config(path: Path, raw: dict) -> MattingExperimentConfig:
         "seed",
         "output_dir",
     }
-    if not required <= raw.keys() or raw.keys() - required - {"video"}:
-        raise ValueError(f"Matting config requires {sorted(required)}; 'video' is optional.")
+    if not required <= raw.keys() or raw.keys() - required - {"video", "mask_study"}:
+        raise ValueError(
+            f"Matting config requires {sorted(required)}; video and mask_study are optional."
+        )
     if raw["protocol"] != "paired_intermediate_per_frame_unfiltered":
         raise ValueError(
             "Only the paired per-frame, intermediate-only, unfiltered protocol is supported."
@@ -137,6 +180,7 @@ def parse_config(path: Path, raw: dict) -> MattingExperimentConfig:
         raw["seed"],
         (path.parent / raw["output_dir"]).resolve(),
         VideoExportConfig(**raw.get("video", {})),
+        MaskStudy(**raw["mask_study"]) if "mask_study" in raw else None,
     )
 
 

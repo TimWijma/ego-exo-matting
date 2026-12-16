@@ -45,6 +45,110 @@ the required dependencies there; `numpy`, Pillow, OpenCV, torch, torchvision,
 Hydra and iopath are needed by the supplied SAM2 backend. Package versions,
 checkpoint hash, source revision and adapter source hashes are recorded per job.
 
+## Mask imperfections
+
+The [study configuration](../configs/experiments/videomatte_imperfections.yaml)
+includes the [same settings](../configs/methods/videomatte.yaml) as the paired
+experiment. Both use the same timebase, anchors, unfiltered intermediate
+frames, model versions and alpha metric definitions below. The study adds
+a binary baseline and nine controlled perturbations.
+
+| Arm | Input guidance | Alpha prediction |
+| --- | --- | --- |
+| A · `dense_gt` | Original binary mask, alpha > 0.5 | SAM2Matting |
+| B · `sparse_propagated` | SAM 2 propagation from 1 FPS anchors | SAM2Matting |
+| C · `propagated_binary` | B's exact PNG | Float 0 or 1 directly |
+| `dilation_*` | A dilated to target IoU 0.95, 0.85 or 0.70 | SAM2Matting |
+| `erosion_*` | A eroded to the same target IoUs | SAM2Matting |
+| `cutout_*` | A with 5%, 15% or 30% of its foreground removed | SAM2Matting |
+
+These controls use Euclidean disk radii and nested cutouts as configured
+in `settings.mask_study`. Each variant starts from A at the original
+resolution. No variant enters SAM 2 propagation.
+
+- **Disk morphology.** For each frame, two Euclidean distance maps give
+  the pixels added or removed at each radius. Dilation stops at the image
+  edge. Erosion treats the exterior as background. With `radii: euclidean`,
+  every distinct pixel distance is eligible, including fractional radii.
+  With `integer`, candidate radii are whole pixels. Both minimize absolute
+  IoU error, include zero and choose the smaller radius on ties. Thin
+  structures and clipping can make a target unreachable. Inspect actual IoU
+  and radius before interpreting results. Multiple targets can yield the same mask.
+- **Local cutout.** Round each fraction of the full foreground area to the
+  nearest pixel, rounding halves up. Sample a start uniformly among pixels
+  in 4-connected components large enough to hold the cutout. Grow through
+  foreground by breadth-first search, visiting up, left, right, then down.
+  With `cutout_sampling: nested`, all levels use prefixes of the same growth
+  order, so the largest count determines eligibility. With `independent`,
+  each level samples its own location. A zero count or infeasible region
+  fails the run with the sequence and frame ID. No samples are dropped.
+- **Randomness.** PCG64 uses a SHA-256 digest of the configured seed,
+  partition-qualified sequence, frame ID and operation, plus the fraction
+  for independent cutouts. Starts vary by frame. This tests spatial errors
+  without enforcing temporal coherence. The seed digest, start coordinates,
+  realized counts, radii and mask hashes are in `experiment.json`.
+- **Inference.** The SAM2Matting worker computes the image embedding once per
+  covered frame and calls the same image predictor separately for each mask.
+  C bypasses the worker. On the 50-clip, 100-frame dataset this gives 4,350
+  scored frames per condition. A and the controlled inputs use reference
+  information and serve as sensitivity tests. Equal IoU need not imply equal
+  boundary quality or equal downstream error.
+
+For a local test on two videos, run these commands from the checkout.
+
+```bash
+cfg=configs/experiments/videomatte_imperfections.yaml
+eem validate "$cfg" --limit-videos 2
+eem run "$cfg" --limit-videos 2 --resume
+```
+
+`--limit-videos N` takes the first N videos in the configured selection
+and saves their names in the run snapshot. With `sequence: all`, the supplied
+configuration lists static clips first, sorted by name, then motion clips.
+This tests the pipeline on a prefix of the dataset. The example writes to
+`outputs/videomatte_matting/imperfections_tiny_first_2/` unless you supply
+`--run-id`. Omit the limit for the full experiment.
+
+```bash
+cfg=configs/experiments/videomatte_imperfections.yaml
+run=outputs/videomatte_matting/imperfections_tiny
+eem validate "$cfg"
+eem run "$cfg" --resume
+eem status "$run"
+eem evaluate "$run"  # force fresh scores using saved predictions
+```
+
+To display an existing run, use `python scripts/matting_summary.py "$run"`.
+This reads `evaluation/summary.json` without running inference or recomputing
+scores. The table gives each video equal weight by default. Add
+`--average frame` to give each scored frame equal weight. The IoU in a
+condition name is the target. The IoU column shows the achieved mean.
+Lower alpha errors and higher mask scores are better.
+
+For Slurm, submit `sbatch slurm/videomatte-imperfections.sbatch` from the
+checkout. If the dataset lives elsewhere, use
+`VIDEOMATTE_DATASET_ROOT=/path/to/datasets sbatch slurm/videomatte-imperfections.sbatch`.
+This directory must contain `videomatte_512x288/`. The launcher sources
+`cluster_variables.sh`, uses the cluster profile and defaults to the checkout's
+`third_party/` and `.venv/bin/python`. An optional first argument selects a
+different experiment YAML. Resubmit the same job after a time limit. Resume
+verifies saved inputs, propagation intervals and predictions, reuses committed
+arms and per-video scores, and recomputes unfinished work. A different
+selection, seed, or transformation setting needs a fresh run ID. Set a target
+list to `[]` to omit that family. Removing `mask_study` restores the paired run.
+
+Transformed PNGs live under `sequences/<encoded_name>/variants/<arm>/`.
+Use `evaluation/frame_scores.csv`, `sequence_scores.csv` and
+`aggregate_scores.csv` for direct comparison. The last file reports both
+equal-frame and equal-sequence means. The `model` column identifies the
+comparison group. For C, `prediction_source=binary` in the frame CSV.
+All six metrics use the same frames. The alpha reference remains the original
+soft matte. `mask_iou` and `boundary_f` are DAVIS J and F on the actual input
+mask against A, with no void pixels and the propagation boundary tolerance
+(0.008 of the image diagonal, rounded up to 5 pixels at 512×288). Both are
+higher-is-better. B and C share those scores. The frame CSV also records
+the target, chosen radius or removed pixel count and fraction.
+
 ## Watch the results
 
 ```bash

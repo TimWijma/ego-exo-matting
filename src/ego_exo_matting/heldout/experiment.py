@@ -1,4 +1,4 @@
-"""One model, independent sessions, atomic window results, no prediction images or logits."""
+"""One model, independent sessions, atomic window results and optional mask inspection."""
 
 import csv
 import json
@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..artifacts import (
     atomic_file,
+    directory_hashes,
     environment_info,
     read_json,
     sha256,
@@ -37,11 +38,28 @@ def check(settings):
         "output_dir",
         "artifacts",
     }
-    options = {"window_sampling", "fusion_confidence_only", "rgb_cache_frames"}
+    options = {"window_sampling", "fusion_confidence_only", "rgb_cache_frames", "inspect"}
     if not required <= settings.keys() or settings.keys() - required - options:
         raise ValueError("Unexpected or missing held-out experiment settings.")
     if settings["artifacts"] != {"logit_storage": "none"}:
         raise ValueError("Held-out evaluation requires logit_storage: none.")
+    if "inspect" in settings:
+        inspect = settings["inspect"]
+        if (
+            not isinstance(inspect, dict)
+            or not {"camera", "object", "frames"} <= inspect.keys()
+            or inspect.keys() - {"take", "camera", "object", "frames"}
+            or any(not isinstance(v, str) or not v for k, v in inspect.items() if k != "frames")
+        ):
+            raise ValueError("Inspection requires camera, object and frames. Take is optional.")
+        frames = inspect["frames"]
+        if (
+            not isinstance(frames, list)
+            or len(frames) != 2
+            or any(type(i) is not int for i in frames)
+            or not 0 <= frames[0] < frames[1]
+        ):
+            raise ValueError("Inspection frames must be increasing original frame indices.")
     data = settings["dataset"]
     if set(data) != {"type", "root", "annotations"} or data["type"] != "egoexo":
         raise ValueError("Expected Ego-Exo4D root and Relations annotations.")
@@ -97,7 +115,7 @@ def validate(settings, *, metadata_only):
         if "window_sampling" in settings
         else None
     )
-    selected = index_sample(sample)
+    selected = select_windows(manifest, sample, settings.get("inspect"))
     if not metadata_only:
         check_videos(settings, manifest, selected)
         if not model.checkpoint.is_file():
@@ -161,6 +179,30 @@ def index_sample(sample):
     return selected
 
 
+def select_windows(manifest, sample, inspect):
+    if inspect is None:
+        return index_sample(sample)
+    # Match the original draw, never resample a smaller population for inspection.
+    jobs = (
+        sample["windows"]
+        if sample is not None
+        else (job for item in manifest["takes"] for job in jobs_for(item, inspect["camera"]))
+    )
+    matches = [
+        job
+        for job in jobs
+        if job["camera"] == inspect["camera"]
+        and job["object"] == inspect["object"]
+        and [job["start"], job["end"]] == inspect["frames"]
+        and ("take" not in inspect or inspect["take"] in (job["take_name"], job["take_uid"]))
+    ]
+    if not matches:
+        raise ValueError(f"No matching window in the held-out selection: {inspect}")
+    if len(matches) > 1:
+        raise ValueError(f"Multiple matching windows. Specify --take: {inspect}")
+    return index_sample({"windows": matches})
+
+
 def progress(root):
     path = root / "statistics.json"
     if not path.exists():
@@ -190,6 +232,7 @@ def infer(root, settings, manifest, config, model_config, selected=None):
     environment = environment_info(adapter=getattr(model_config, "backend", None))
     print(f"CUDA devices: {environment.pop('cuda_devices')}", flush=True)
     freeze(root / "environment.json", environment)
+    mask_dir = root / "masks" if "inspect" in settings else None
     model = None
     with closing(sqlite3.connect(root / "windows.sqlite")) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS results(
@@ -197,6 +240,9 @@ def infer(root, settings, manifest, config, model_config, selected=None):
             PRIMARY KEY(uid,camera,object,target))""")
         db.execute("""CREATE TABLE IF NOT EXISTS videos(
             uid TEXT, camera TEXT, digest TEXT, PRIMARY KEY(uid,camera))""")
+        if mask_dir is not None:
+            ((uid, _),) = selected
+            manifest = {"takes": [t for t in manifest["takes"] if t["take_uid"] == uid]}
         for item, _, tracks in selected_tracks(settings, manifest):
             uid = item["take_uid"]
             for camera, relative in item["videos"].items():
@@ -222,6 +268,9 @@ def infer(root, settings, manifest, config, model_config, selected=None):
                     planned = [j for j in planned if (j["object"], j["target"]) in selected[key]]
                 if done - {(j["object"], j["target"]) for j in planned}:
                     raise ValueError(f"Unexpected saved targets for {video}")
+                if done and mask_dir is not None:
+                    if read_json(root / "mask_hashes.json") != directory_hashes(mask_dir):
+                        raise ValueError("Saved inspection masks changed or are missing.")
                 jobs = [j for j in planned if (j["object"], j["target"]) not in done]
                 print(f"{item['take_name']} {camera}: {len(jobs)} remaining", flush=True)
                 if jobs and model is None:
@@ -244,9 +293,12 @@ def infer(root, settings, manifest, config, model_config, selected=None):
                             model,
                             config,
                             fusion_confidence_only=settings.get("fusion_confidence_only", False),
+                            mask_dir=mask_dir,
                         )
                     except Exception as error:
                         raise RuntimeError(f"Failed held-out window {job}: {error}") from error
+                    if mask_dir is not None:
+                        write_json(root / "mask_hashes.json", directory_hashes(mask_dir))
                     with db:
                         db.execute(
                             "INSERT INTO results VALUES (?,?,?,?,?)",
@@ -266,7 +318,7 @@ def run(root, settings, stage, *, statistics_only):
     if "window_sampling" in settings:
         sample = sample_windows(manifest, settings["window_sampling"])
         freeze(root / "window_sample.json", sample)
-    selected = index_sample(sample)
+    selected = select_windows(manifest, sample, settings.get("inspect"))
     stats = describe(manifest, selected)
     write_json(root / "statistics.json", stats)
     write_csv(

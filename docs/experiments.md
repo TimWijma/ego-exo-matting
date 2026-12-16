@@ -129,7 +129,22 @@ Normal validation and inference require all selected video files.
 Missing files stop the run without substituting a different sample.
 A resume checks the resolved selection against the saved manifest.
 
-### Process one camera
+### Process one object or camera
+
+Use `--object` with the exact Relations name, including the instance suffix.
+List eligible objects first, then select one for the same camera.
+
+```bash
+cfg=configs/experiments/egoexo.yaml
+eem validate "$cfg" --metadata-only --camera cam01
+eem run "$cfg" --camera cam01 --object "skillet_0" --run-id cooking_cam01_skillet
+```
+
+Without a camera filter, the selected object runs in all qualifying views.
+You can also set `settings.object` in YAML. A CLI value overrides it and
+a bare `--object` clears it. The filter applies before take sampling.
+Each explicitly requested take must contain a qualifying match. Resume
+with the same filters.
 
 For either Ego-Exo4D experiment, pass an exact camera name to `eem validate`
 or `eem run`. Omit `--camera` or leave it empty to process all qualifying views.

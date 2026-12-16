@@ -71,8 +71,8 @@ its four scalar result rows together in `windows.sqlite`. A restart checks
 the configuration, selection, metadata, model weights, environment, code
 and video hashes. It skips committed windows and retries unfinished ones.
 Missing videos, incompatible resolutions and inference failures stop the
-run. The run log is in `logs/run.log`. No full logits, predicted masks or
-RGB files are retained. The rolling RGB cache lives on scratch. Long
+run. The run log is in `logs/run.log`. By default, no full logits, predicted
+masks or RGB files are retained. The rolling RGB cache lives on scratch. Long
 windows at 0.1 annotation fps can span 601 frames. The supplied YAML
 offloads video and tracking state to CPU and disables the extended
 GPU feature cache for this reason. Budget CPU RAM, scratch and GPU time
@@ -195,3 +195,52 @@ This writes `partial_*` reports under `evaluation/` and includes the count of
 committed windows. Those windows follow video processing order and may have
 uneven coverage across configurations. Resubmit the same job after a timeout
 to continue from the last committed window.
+
+## Inspect one window
+
+Use the exact camera, Relations object name and original start and end
+frame numbers from `window_sample.json` or `evaluation/samples.csv`.
+
+```bash
+eem run configs/experiments/egoexo_heldout_sampled.yaml \
+  --take iiith_cooking_131_2 --camera cam01 \
+  --object "green egg crate_0" --frames 8010 8070 \
+  --run-id crate_cam01_8040
+```
+
+The same options work with `eem validate` and in the YAML `settings.inspect`
+block. The take name or UID is optional for unique matches. Inspection
+matches one eligible window after the configured sampling steps. A missing
+or ambiguous match is an error. The full draw remains in `window_sample.json`
+for sampled runs. Only the matching window runs inference and contributes to
+the inspection reports. Use a distinct run ID per example. Omitting it appends
+`_inspect` to the configured ID.
+
+For this example, `masks/forward/` contains frames 8010–8039 and
+`masks/backward/` contains 8070–8041. These binary PNGs show the existing
+directional passes, including the seed frame. Even an empty seed participates
+in the original fusion pass. At the target, `masks/8040_*.png` contains the
+ground truth, each available directional prediction and both fusion results.
+An unavailable direction has no target PNG. An absent ground truth is black.
+Inspection uses the configured logit threshold and adds no propagation passes.
+Resume verifies the saved masks against `mask_hashes.json`.
+
+### Render the inspection
+
+```bash
+run=outputs/egoexo_heldout/crate_cam01_8040
+eem render "$run" --panels rgb overlay mask
+eem render "$run" --panels rgb overlay mask --fusion visibility_aware
+```
+
+The preview plays in chronological order. It uses forward masks before
+the held-out frame and backward masks after it. At the target it shows the
+saved `original` fusion by default. `--fusion visibility_aware` changes only
+that frame. The multi-panel caption identifies the target and fusion method.
+Each MP4 and its JSON frame list go under `visualizations/<fusion>/`.
+
+The default panel is `overlay`. RGB and overlay panels require the original
+video and verify its hash. A mask-only preview (`--panels mask`) works
+without the video and uses uniform playback timing between the recorded
+endpoints. Rendering checks the saved mask hashes and runs no inference.
+Regular held-out runs have no saved masks to render.

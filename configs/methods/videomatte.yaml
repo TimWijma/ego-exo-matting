@@ -1,0 +1,14 @@
+dataset: {include: ../datasets/videomatte.yaml}
+sequence: all
+binary_threshold: 0.5
+anchor_fps: 1.0
+protocol: paired_intermediate_per_frame_unfiltered
+propagation_config:
+  model: {include: ../models/sam2_tiny.yaml}
+  interpolation: {include: bidirectional.yaml}
+  artifacts: {logit_storage: none}
+models:
+  - {include: ../models/sam2matting_tiny.yaml}
+metrics: {include: matting_metrics.yaml}
+seed: 0
+video: {enabled: false, encoder_preset: veryfast}

@@ -258,7 +258,7 @@ def execute(root, spec, scratch, resume, *, overwrite=False, statistics_only=Fal
             stage("predict")
             paired.predict(config, resume=resume)
             stage("evaluate")
-            evaluate(root)
+            evaluate(root, resume=resume)
             if config.video.enabled:
                 from .visualization import render
 
@@ -273,7 +273,9 @@ def saved_config(root: Path):
     return read_json(path)
 
 
-def evaluate(root: Path, *, retained_only=False, acceptance_threshold=None, partial=False):
+def evaluate(
+    root: Path, *, retained_only=False, acceptance_threshold=None, partial=False, resume=False
+):
     spec = saved_config(root)
     if partial and spec["type"] != "egoexo_heldout":
         raise ValueError("--partial is available for held-out experiments.")
@@ -287,7 +289,7 @@ def evaluate(root: Path, *, retained_only=False, acceptance_threshold=None, part
         if retained_only or acceptance_threshold is not None:
             raise ValueError("The paired matting protocol does not filter predictions.")
         config = parse_matting(root / "config.json", spec["settings"])
-        report = score_mattes(config)
+        report = score_mattes(config, resume=resume)
         print(json.dumps(report["aggregates"], indent=2))
     elif spec["type"] == "propagation" and spec["settings"]["evaluate"]:
         report = evaluate_scores(

@@ -19,6 +19,41 @@ from .base import MattingModel, validate_alpha
 from .outputs import check_arm
 
 
+def _save_predictions(directory, video, group, predictions, request_hash):
+    shape = video.shape
+    with TemporaryDirectory(dir=directory, prefix=".predict-") as tmp:
+        seen = {arm: set() for arm in group}
+        for arm in group:
+            (Path(tmp) / arm).mkdir()
+        for arm, prediction in predictions:
+            index = prediction.frame_index
+            if (
+                arm not in group
+                or type(index) is not int
+                or index not in group[arm]
+                or index in seen[arm]
+            ):
+                raise ValueError(f"Unexpected/duplicate model frame: {arm} {index}")
+            alpha = validate_alpha(prediction.alpha, shape)
+            np.savez_compressed(Path(tmp) / arm / f"{index:06d}.npz", alpha=alpha)
+            seen[arm].add(index)
+        for arm, masks in group.items():
+            if seen[arm] != set(masks):
+                raise ValueError(f"Missing model frames for {arm}: {set(masks) - seen[arm]}")
+            staged = Path(tmp) / arm
+            entry = {
+                "sequence": video.name,
+                "key": directory.name,
+                "arm": arm,
+                "frame_indices": sorted(seen[arm]),
+                "request_sha256": request_hash,
+                "sha256": {p.name: sha256(p) for p in sorted(staged.glob("*.npz"))},
+            }
+            write_json(staged / "checkpoint.json", entry)
+            staged.rename(directory / arm)
+            yield entry
+
+
 def run_worker(
     request_path: Path, model: MattingModel | None = None, *, resume=False, image_root=Path()
 ) -> Path:
@@ -93,51 +128,43 @@ def run_worker(
                     for frame in item["frames"]
                 ),
             )
+            directory = output / item["key"]
+            directory.mkdir(parents=True, exist_ok=True)
+            pending = {}
             for arm, paths in item["masks"].items():
-                # Identical RNG starts for the two mask sources and every sequence.
+                masks = {int(index): Path(path) for index, path in paths.items()}
+                target = directory / arm
+                if not target.exists():
+                    pending[arm] = masks
+                    continue
+                if not resume:
+                    raise FileExistsError(target)
+                entry = read_json(target / "checkpoint.json")
+                if entry["request_sha256"] != record["request_sha256"]:
+                    raise ValueError(f"Changed request for {target}")
+                check_arm(target, entry, item["name"], item["key"], arm, sorted(masks))
+                record["predictions"].append(entry)
+
+            # Only the framewise SAM2Matting adapter can share image embeddings.
+            shared = request.get("share_image_features") and hasattr(model, "predict_guidance")
+            groups = [pending] if shared and pending else [{k: v} for k, v in pending.items()]
+            for group in groups:
                 random.seed(request["seed"])
                 np.random.seed(request["seed"])
                 if "torch" in sys.modules:
                     import torch
 
                     torch.manual_seed(request["seed"])
-                masks = {int(index): Path(path) for index, path in paths.items()}
-                target = output / item["key"] / arm
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists():
-                    if not resume:
-                        raise FileExistsError(target)
-                    entry = read_json(target / "checkpoint.json")
-                    if entry["request_sha256"] != record["request_sha256"]:
-                        raise ValueError(f"Changed request for {target}")
-                    check_arm(target, entry, item["name"], item["key"], arm, sorted(masks))
+                if shared:
+                    predictions = model.predict_guidance(video, group)
                 else:
-                    with TemporaryDirectory(dir=target.parent, prefix=".predict-") as tmp:
-                        staged = Path(tmp) / arm
-                        staged.mkdir()
-                        seen = set()
-                        for prediction in model.predict(video, masks):
-                            index = prediction.frame_index
-                            if type(index) is not int or index not in masks or index in seen:
-                                raise ValueError(f"Unexpected/duplicate model frame: {index}")
-                            alpha = validate_alpha(prediction.alpha, video.shape)
-                            np.savez_compressed(staged / f"{index:06d}.npz", alpha=alpha)
-                            seen.add(index)
-                        if seen != set(masks):
-                            raise ValueError(
-                                f"Model did not return every requested frame: {set(masks) - seen}"
-                            )
-                        entry = {
-                            "sequence": item["name"],
-                            "key": item["key"],
-                            "arm": arm,
-                            "frame_indices": sorted(seen),
-                            "request_sha256": record["request_sha256"],
-                            "sha256": {p.name: sha256(p) for p in sorted(staged.glob("*.npz"))},
-                        }
-                        write_json(staged / "checkpoint.json", entry)
-                        staged.rename(target)
-                record["predictions"].append(entry)
+                    arm, masks = next(iter(group.items()))
+                    predictions = ((arm, p) for p in model.predict(video, masks))
+                record["predictions"].extend(
+                    _save_predictions(
+                        directory, video, group, predictions, record["request_sha256"]
+                    )
+                )
                 write_json(output / "job.json", record)
         record["status"] = "completed"
     except BaseException as error:

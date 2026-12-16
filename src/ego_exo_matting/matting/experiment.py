@@ -13,6 +13,7 @@ from PIL import Image
 
 from ..artifacts import load_saved_mask_frames, sha256, write_json
 from .config import MattingExperimentConfig, load_propagation_settings
+from .imperfections import variants
 from .outputs import prediction_root
 
 
@@ -74,12 +75,14 @@ def prepare(config: MattingExperimentConfig, *, managed=False) -> Path:
             directory = root / "sequences" / plan["key"]
             mask_dir = directory / "dense_binary"
             mask_dir.mkdir(parents=True, exist_ok=managed)
+            if config.mask_study:
+                for arm in config.mask_study.arms:
+                    (directory / "variants" / arm).mkdir(parents=True, exist_ok=managed)
             frames, sparse_frames = [], []
             for index, frame in enumerate(sequence.video.frames):
                 mask_path = mask_dir / f"{index:06d}.png"
-                Image.fromarray(
-                    (sequence.load_alpha(index) > config.binary_threshold).astype(np.uint8) * 255
-                ).save(mask_path)
+                binary = sequence.load_alpha(index) > config.binary_threshold
+                Image.fromarray(binary.astype(np.uint8) * 255).save(mask_path)
                 item = {
                     "id": frame.id,
                     "image": str(frame.image_path.resolve()),
@@ -100,6 +103,18 @@ def prepare(config: MattingExperimentConfig, *, managed=False) -> Path:
                         "binary_mask_sha256": sha256(mask_path),
                     }
                 )
+                if config.mask_study and index in plan["covered_indices"]:
+                    records = {}
+                    try:
+                        for arm, mask, params in variants(
+                            binary, config.mask_study, config.seed, plan["name"], frame.id
+                        ):
+                            path = directory / "variants" / arm / mask_path.name
+                            Image.fromarray(mask.astype(np.uint8) * 255).save(path)
+                            records[arm] = {**params, "path": str(path), "sha256": sha256(path)}
+                    except ValueError as exc:
+                        raise ValueError(f"{plan['name']} frame {frame.id}: {exc}") from exc
+                    frames[-1]["variants"] = records
             # Generic propagation expects integer object IDs; binary PNG foreground
             # is 255, used as the single object ID (not confused with DAVIS void).
             sparse_path = directory / "sparse_masks.json"
@@ -176,7 +191,13 @@ def load_prepared(config: MattingExperimentConfig) -> dict:
         expected = [(f["id"], f["image"], f["timestamp"], f["alpha"]) for f in sequence["frames"]]
         if identities != expected:
             raise ValueError(f"Source frame identities/timestamps changed: {sequence['name']}")
-        for frame in sequence["frames"]:
+        for index, frame in enumerate(sequence["frames"]):
+            if config.mask_study and index in sequence["covered_indices"]:
+                if set(frame["variants"]) != set(config.mask_study.arms):
+                    raise ValueError(f"Changed guidance arms: {sequence['name']} frame {index}")
+                for variant in frame["variants"].values():
+                    if sha256(Path(variant["path"])) != variant["sha256"]:
+                        raise ValueError(f"Changed guidance mask: {variant['path']}")
             for field in ("image", "alpha", "binary_mask"):
                 if sha256(Path(frame[field])) != frame[f"{field}_sha256"]:
                     raise ValueError(f"Source {field} changed: {frame[field]}")
@@ -256,13 +277,29 @@ def predict(config: MattingExperimentConfig, *, resume=False) -> None:
                     "sparse_propagated": propagated_masks(
                         Path(sequence["propagation_config"]).parent / "propagation", sequence
                     ),
+                    **{
+                        arm: {
+                            i: sequence["frames"][i]["variants"][arm]["path"]
+                            for i in sequence["covered_indices"]
+                        }
+                        for arm in (config.mask_study.arms if config.mask_study else ())
+                    },
                 },
             }
         )
-    predict_sequences(config.output_dir, config.models, config.seed, sequences, resume=resume)
+    predict_sequences(
+        config.output_dir,
+        config.models,
+        config.seed,
+        sequences,
+        resume=resume,
+        share_image_features=config.mask_study is not None,
+    )
 
 
-def predict_sequences(output, models, seed, sequences, *, resume, image_root=None):
+def predict_sequences(
+    output, models, seed, sequences, *, resume, image_root=None, share_image_features=False
+):
     """Keep transient RGB locations outside the request identity across Slurm attempts."""
     requests = output / "requests"
     requests.mkdir(parents=True, exist_ok=True)
@@ -287,6 +324,8 @@ def predict_sequences(output, models, seed, sequences, *, resume, image_root=Non
                 if name in model["options"]
             },
         }
+        if share_image_features and model["backend"] == "sam2matting":
+            request["share_image_features"] = True
         path = requests / f"{model['id']}.json"
         # Include prompt/RGB hashes so cached predictions cannot outlive changed inputs.
         request["input_sha256"] = {

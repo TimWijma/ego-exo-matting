@@ -1,8 +1,8 @@
 #!/bin/bash
 #SBATCH --job-name=egoexo-sampled
 #SBATCH --partition=main-gpu,dmb-gpu
-#SBATCH --output=eem-sampled-%j.log
-#SBATCH --error=eem-sampled-%j.err
+#SBATCH --output=logs/eem-sampled-%j.log
+#SBATCH --error=logs/eem-sampled-%j.err
 #SBATCH --gres=gpu:lovelace:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=64G

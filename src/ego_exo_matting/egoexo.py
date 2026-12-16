@@ -20,6 +20,7 @@ def selection_plan(settings):
         "dataset",
         "selection",
         "camera",
+        "object",
         "frames",
         "model",
         "models",

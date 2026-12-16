@@ -6,6 +6,7 @@ import shlex
 from pathlib import Path
 
 from . import runs
+from .matting.config import parse_config as parse_matting
 from .settings import resolve
 
 
@@ -20,10 +21,30 @@ def main(argv=None):
         cmd.add_argument("--env", default="local", help="Profile name or environment YAML path")
         cmd.add_argument("--run-id", help="Choose a distinct output directory")
         cmd.add_argument(
+            "--limit-videos",
+            type=int,
+            metavar="N",
+            help="Test matting on the first N configured videos. Defaults to a separate run ID.",
+        )
+        cmd.add_argument(
             "--camera",
             nargs="?",
             const="",
             help="Process one Ego-Exo4D camera. Omit or leave empty for all qualifying cameras.",
+        )
+        cmd.add_argument(
+            "--object",
+            nargs="?",
+            const="",
+            help="Process one exact Ego-Exo4D Relations object name. Leave empty for all objects.",
+        )
+        cmd.add_argument("--take", help="Held-out inspection take name or UID.")
+        cmd.add_argument(
+            "--frames",
+            type=int,
+            nargs=2,
+            metavar=("START", "END"),
+            help="Save held-out masks for these endpoints with --camera and --object.",
         )
         if name == "validate":
             cmd.add_argument(
@@ -71,6 +92,11 @@ def main(argv=None):
     )
     cmd.add_argument("--model")
     cmd.add_argument(
+        "--fusion",
+        choices=("original", "visibility_aware"),
+        help="Held-out target mask to display (default: original).",
+    )
+    cmd.add_argument(
         "--panels",
         nargs="*",
         metavar="PANEL",
@@ -83,13 +109,42 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.action in ("validate", "run"):
         root, spec, scratch = resolve(args.config, args.env, args.run_id)
-        if args.camera is not None:
-            if spec["type"] != "egoexo":
-                parser.error("--camera requires an Ego-Exo4D configuration.")
-            if args.camera:
-                spec["settings"]["camera"] = args.camera
-            else:
-                spec["settings"].pop("camera", None)
+        if args.limit_videos is not None:
+            if spec["type"] != "matting":
+                parser.error("--limit-videos requires a matting configuration.")
+            settings = spec["settings"]
+            names = parse_matting(args.config.resolve(), settings).sequences
+            if not 1 <= args.limit_videos <= len(names):
+                parser.error(f"--limit-videos must be between 1 and {len(names)}.")
+            # Freeze the exact sample identities in the normal run snapshot.
+            settings["sequence"] = list(names[: args.limit_videos])
+            if args.run_id is None:
+                spec["run_id"] += f"_first_{args.limit_videos}"
+                root = root.with_name(spec["run_id"])
+                settings["output_dir"] = str(root)
+        if spec["type"] == "egoexo_heldout":
+            settings = spec["settings"]
+            for key in ("camera", "object", "take", "frames"):
+                value = getattr(args, key)
+                if value is not None:
+                    settings.setdefault("inspect", {})[key] = value
+            if "inspect" in settings and args.run_id is None:
+                spec["run_id"] += "_inspect"
+                root = root.with_name(spec["run_id"])
+                settings["output_dir"] = str(root / "predictions")
+        else:
+            if args.take is not None or args.frames is not None:
+                parser.error("--take and --frames require a held-out Ego-Exo4D configuration.")
+            for key in ("camera", "object"):
+                value = getattr(args, key)
+                if value is None:
+                    continue
+                if spec["type"] != "egoexo":
+                    parser.error(f"--{key} requires an Ego-Exo4D configuration.")
+                if value:
+                    spec["settings"][key] = value
+                else:
+                    spec["settings"].pop(key, None)
         if spec["type"] == "egoexo_heldout" and args.action == "run" and args.dry_run:
             if args.overwrite:
                 parser.error("Use a new --run-id or --resume for held-out statistics.")

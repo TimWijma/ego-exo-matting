@@ -39,6 +39,17 @@ def test_sam2_resets_state_and_requests_exact_inclusive_ranges():
     assert predictor.events.count("reset") == 4
     assert ("track", 24, 24, True) in predictor.events
     assert ("track", 12, 12, False) in predictor.events
+    intermediate = []
+    retained = session.propagate_selected(
+        start=24,
+        end=12,
+        mask=mask,
+        retain={12},
+        on_intermediate=lambda index, logits: intermediate.append((index, logits.shape)),
+    )
+    assert intermediate == [(i, mask.shape) for i in range(24, 12, -1)]
+    assert set(retained) == {12}
+    assert predictor.events.count("reset") == 5
 
 
 def test_staging_preserves_png_bytes_and_postprocessing_failure_is_fatal(video, tmp_path):

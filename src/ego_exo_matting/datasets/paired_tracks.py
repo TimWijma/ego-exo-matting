@@ -80,6 +80,9 @@ def plan(settings):
     camera = settings.get("camera")
     if camera is not None and not isinstance(camera, str):
         raise ValueError("Specify a single Ego-Exo4D camera name.")
+    object_name = settings.get("object")
+    if object_name is not None and not isinstance(object_name, str):
+        raise ValueError("Specify a single Ego-Exo4D object name.")
     frames = settings.get("frames")
     if frames is not None and (
         not isinstance(frames, list)
@@ -103,12 +106,18 @@ def plan(settings):
         take = takes[uid]
         if take["take_name"] != name:
             raise ValueError(f"Take name mismatch for {uid}: {name!r}")
+        if object_name:
+            if object_name not in tracks:
+                continue
+            tracks = {object_name: tracks[object_name]}
         objects = list(_pairs(take, tracks, frames, camera))
         if objects:
             eligible[uid] = {"take_uid": uid, "take_name": name, "objects": objects}
         if requested and eligible.keys() == requested:
             break
     context = f" for camera {camera!r}" if camera else ""
+    if object_name:
+        context += f" matching object {object_name!r}"
     if requested and requested - eligible.keys():
         failed = sorted(takes[uid]["take_name"] for uid in requested - eligible.keys())
         raise ValueError(
@@ -137,6 +146,7 @@ def plan(settings):
     return {
         "selection": selection,
         **({"camera": camera} if camera else {}),
+        **({"object": object_name} if object_name else {}),
         "frames": frames,
         "eligible_count": len(eligible),
         "missing_metadata": missing,

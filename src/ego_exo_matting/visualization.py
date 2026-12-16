@@ -1,5 +1,8 @@
 """Compose aligned MP4 panels directly from saved frames, without inference."""
 
+import json
+import sqlite3
+from contextlib import closing
 from itertools import islice, repeat
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +11,7 @@ from urllib.parse import quote
 import numpy as np
 from PIL import Image
 
-from .artifacts import load_saved_mask_frames, read_json, sha256, write_json
+from .artifacts import directory_hashes, load_saved_mask_frames, read_json, sha256, write_json
 from .datasets.alpha import load_alpha
 from .datasets.davis import DAVIS_VOID_LABEL
 from .datasets.paired_tracks import view_path
@@ -51,12 +54,85 @@ def _ego_views(root, sequence, object_id, camera):
                     yield item, obj, cam, name
 
 
+def _inspection(root, settings, sequence, object_id, camera):
+    inspect = settings.get("inspect")
+    if not inspect:
+        raise ValueError("Held-out rendering requires masks saved in inspection mode.")
+    if not (root / "mask_hashes.json").is_file() or not (root / "windows.sqlite").is_file():
+        raise ValueError("Finish the held-out inspection before rendering.")
+    uri = (root / "windows.sqlite").resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        records = db.execute(
+            "SELECT rows, digest FROM results JOIN videos USING (uid, camera)"
+        ).fetchall()
+    if len(records) != 1:
+        raise ValueError("Expected one committed inspection window.")
+    rows, digest = records[0]
+    job = json.loads(rows)[0]
+    if (
+        job["object"] != inspect["object"]
+        or job["camera"] != inspect["camera"]
+        or [job["start"], job["end"]] != inspect["frames"]
+        or ("take" in inspect and inspect["take"] not in (job["take_uid"], job["take_name"]))
+    ):
+        raise ValueError("Committed window differs from the inspection settings.")
+    if (
+        sequence not in (None, f"{job['take_name']}/{job['camera']}")
+        or object_id not in (None, job["object"])
+        or camera not in (None, job["camera"])
+    ):
+        return None
+    return job, digest
+
+
+def _inspection_frames(root, settings, job, digest, fusion):
+    if sha256(root / "selection.json") != read_json(root / "selection_sha256.json")["selection"]:
+        raise ValueError("Saved inspection selection changed.")
+    masks = root / "masks"
+    hashes = read_json(root / "mask_hashes.json")
+    if directory_hashes(masks) != hashes:
+        raise ValueError("Saved inspection masks changed or are missing.")
+    takes = read_json(root / "selection.json")["takes"]
+    (take,) = [t for t in takes if t["take_uid"] == job["take_uid"]]
+    video = Path(settings["dataset"]["root"]) / take["videos"][job["camera"]]
+    start, target, end = job["start"], job["target"], job["end"]
+    # Only the endpoints and target have saved timestamps. Check the uniform
+    # playback timeline against decoded PTS when rendering source RGB.
+    times = np.linspace(job["start_seconds"], job["end_seconds"], end - start + 1)
+    times[target - start] = job["target_seconds"]
+    frames = []
+    for i, timestamp in enumerate(times, start):
+        direction = "forward" if i < target else "backward"
+        name = f"{target}_{fusion}.png" if i == target else f"{direction}/{i}.png"
+        if name not in hashes:
+            raise ValueError(f"Missing inspection mask: {name}")
+        frames.append(
+            dict(
+                id=str(i),
+                index=i - start,
+                timestamp=float(timestamp),
+                timestamp_source="saved" if i in (start, target, end) else "interpolated",
+                anchor=i in (start, end),
+                mask=masks / name,
+                method=fusion if i == target else direction,
+                held_out=i == target,
+            )
+        )
+    return frames, {"video": str(video), "video_sha256": digest}
+
+
 def render_choices(root, *, sequence=None, object_id=None, camera=None):
     """Read only saved metadata. A lookup never opens source frames or predictions."""
     spec = saved_config(root)
     kind = spec["type"]
     if kind == "matting":
         return {"panels": MATTES}
+    if kind == "egoexo_heldout":
+        match = _inspection(root, spec["settings"], sequence, object_id, camera)
+        if not match:
+            return {"object": [], "camera": [], "panels": ()}
+        job, _ = match
+        return {"object": [job["object"]], "camera": [job["camera"]], "panels": SPARSE_MASKS}
     if kind == "egoexo":
         views = list(_ego_views(root, sequence, object_id, camera))
         panels = EGO_MATTES if spec.get("settings", {}).get("models") else SPARSE_MASKS
@@ -135,6 +211,8 @@ def _compose(images, panels, frame):
     label = f"Frame {frame['id']}"
     if frame["anchor"]:
         label += " | anchor"
+    elif frame.get("held_out"):
+        label += f" | held-out | {frame['method']}"
     elif frame.get("accepted") is False:
         label += " | rejected candidate"
     return titled_panels(images, [TITLES[p] for p in panels], label)
@@ -160,6 +238,10 @@ def _camera_frames(source, frames):
             raise ValueError("Saved timestamps disagree with the source frame rate.")
         decoded = islice(container.decode(video=0), first, first + len(frames))
         for index, (saved, frame) in enumerate(zip(frames, decoded, strict=True), first):
+            if saved.get("timestamp_source") == "interpolated":
+                if frame.pts != round(saved["timestamp"] / frame.time_base):
+                    raise ValueError(f"Source frame timestamp differs at {index}.")
+                saved.update(timestamp=frame.time, timestamp_source="decoded")
             if frame.is_corrupt or int(saved["id"]) != index or frame.time != saved["timestamp"]:
                 raise ValueError(f"Source frame or timestamp changed at {index}.")
             yield frame.to_ndarray(format="rgb24")
@@ -193,7 +275,7 @@ def _mask_images(run, frames, source, panels, opacity, mattes=None):
         _camera_frames(source, frames) if source and need_rgb else repeat(None, len(frames))
     )
     for saved, rgb in zip(frames, rgb_frames, strict=True):
-        info = run["frame_manifest"][saved["index"]]
+        info = run["frame_manifest"][saved["index"]] if run is not None else None
         with Image.open(saved["mask"]) as image:
             mask = np.asarray(image)
         if mask.ndim != 2 or mask.dtype != np.uint8 or not np.isin(mask, [0, 255]).all():
@@ -274,6 +356,7 @@ def render(
     object_id=None,
     camera=None,
     model=None,
+    fusion=None,
     fps=None,
     opacity=0.45,
     overwrite=False,
@@ -287,18 +370,30 @@ def render(
     allowed = {
         "matting": MATTES,
         "egoexo": EGO_MATTES if models else SPARSE_MASKS,
+        "egoexo_heldout": SPARSE_MASKS,
         "propagation": MASKS,
     }[kind]
     if panels and set(panels) - set(allowed):
         raise ValueError(f"Available panels for {kind}: {', '.join(allowed)}")
     if (
         (kind != "matting" and not models and model is not None)
-        or (kind != "egoexo" and camera is not None)
+        or (kind not in ("egoexo", "egoexo_heldout") and camera is not None)
+        or (kind != "egoexo_heldout" and fusion is not None)
         or (kind == "matting" and object_id is not None)
     ):
         raise ValueError(f"Unsupported selector for {kind}.")
     paths = []
-    if kind == "matting":
+    if kind == "egoexo_heldout":
+        panels = panels or ["overlay"]
+        fusion = fusion or "original"
+        if fusion not in ("original", "visibility_aware"):
+            raise ValueError("Choose original or visibility_aware fusion.")
+        match = _inspection(root, spec["settings"], sequence, object_id, camera)
+        if match:
+            frames, source = _inspection_frames(root, spec["settings"], *match, fusion)
+            images = _mask_images(None, frames, source, panels, opacity)
+            paths.append(_encode(output / fusion, panels, frames, images, **options))
+    elif kind == "matting":
         config = parse_config(root / "config.json", spec["settings"])
         options["preset"] = config.video.encoder_preset
         manifest = load_prepared(config)
@@ -306,7 +401,7 @@ def render(
         for backend in config.models:
             if model is not None and model != backend["id"]:
                 continue
-            predictions = prediction_root(root, backend, manifest)
+            predictions = prediction_root(root, backend, manifest, arms=config.prediction_arms)
             for item in manifest["sequences"]:
                 if sequence is not None and sequence != item["name"]:
                     continue

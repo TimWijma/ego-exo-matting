@@ -126,6 +126,15 @@ def test_camera_filter_keeps_pair_evidence_but_only_schedules_one_view(settings)
         selection_plan({**settings, "camera": "unknown"})
 
 
+def test_object_filter_matches_exact_names_and_preserves_pair_requirements(settings):
+    plan = selection_plan({**settings, "object": "spoon"})
+    assert plan["object"] == "spoon"
+    assert list(plan["takes"][0]["videos"]) == ["gp01", "gp02"]
+    for name in ("mug", "different_times", "spoon"):
+        with pytest.raises(ValueError, match=name):
+            selection_plan({**settings, "object": name, "camera": "gp03"})
+
+
 @pytest.mark.parametrize("command", ["run", "validate"])
 def test_camera_flag_requires_egoexo(command, capsys):
     config = Path(__file__).resolve().parents[1] / "configs/experiments/davis.yaml"
@@ -181,6 +190,10 @@ def test_shared_tracks_run_once_per_camera_with_sparse_anchors(
     main(["validate", *args, "--metadata-only", "--camera", "gp03"])
     plan = json.loads(capsys.readouterr().out)["plan"]
     assert list(plan["takes"][0]["videos"]) == ["gp03"]
+    main(["validate", *args, "--metadata-only", "--camera", "gp01", "--object", "mug/0"])
+    filtered = json.loads(capsys.readouterr().out)["plan"]["takes"][0]
+    assert [obj["object"] for obj in filtered["objects"]] == ["mug/0"]
+    assert list(filtered["videos"]) == ["gp01"]
     assert not root.exists()
     with pytest.raises(FileNotFoundError, match="Stage"):
         main(["run", *args])
@@ -272,6 +285,10 @@ def test_shared_tracks_run_once_per_camera_with_sparse_anchors(
         panels = ["mask", "alpha"] if matting else ["mask"]
         main(["render", str(root), "--object", "mug/0", "--camera", "gp01", "--panels", *panels])
         assert len(list(root.glob("visualizations/**/*.mp4"))) == 1
+    capsys.readouterr()
+    main(["run", *args, "--camera", "gp01", "--object", "spoon", "--dry-run"])
+    views = json.loads(capsys.readouterr().out)["plan"]["views"]
+    assert [(v["camera"], v["object"]) for v in views] == [("gp01", "spoon")]
     # Only the selected exo video needs to be staged, even for full validation.
     (tmp_path / "tea/gp01.mp4").unlink()
     single = [*args, "--run-id", "single", "--camera", "gp03"]

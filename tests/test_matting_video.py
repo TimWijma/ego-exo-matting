@@ -46,13 +46,22 @@ def saved_mattes(tmp_path, monkeypatch):
         "evaluation_indices": [1],
     }
     # Exercise panel composition and encoding with an already verified prediction index.
-    config = SimpleNamespace(video=VideoExportConfig(), models=[{"id": "test"}])
+    config = SimpleNamespace(
+        video=VideoExportConfig(),
+        models=[{"id": "test"}],
+        prediction_arms=("dense_gt", "sparse_propagated"),
+    )
     monkeypatch.setattr(
         visualization, "saved_config", lambda root: {"type": "matting", "settings": {}}
     )
     monkeypatch.setattr(visualization, "parse_config", lambda path, settings: config)
     monkeypatch.setattr(visualization, "load_prepared", lambda cfg: {"sequences": [sequence]})
-    monkeypatch.setattr(visualization, "prediction_root", lambda *args: predictions)
+
+    def checked_root(root, backend, manifest, *, arms):
+        assert arms == config.prediction_arms
+        return predictions
+
+    monkeypatch.setattr(visualization, "prediction_root", checked_root)
     return sequence, predictions
 
 

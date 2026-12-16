@@ -187,7 +187,7 @@ class _SAM2Session:
     ) -> dict[int, NDArray[np.float32]]:
         return self.propagate_selected(start=start, end=end, mask=mask, retain=None)
 
-    def propagate_selected(self, *, start, end, mask, retain):
+    def propagate_selected(self, *, start, end, mask, retain, on_intermediate=None):
         if not 0 <= start < self.state["num_frames"] or not 0 <= end < self.state["num_frames"]:
             raise ValueError("Propagation indices are outside the clip.")
         if mask.shape != self.shape or mask.dtype != np.bool_:
@@ -206,6 +206,8 @@ class _SAM2Session:
                 raise RuntimeError(f"Unexpected SAM 2 object IDs: {object_ids}.")
             visited.add(frame_index)
             if retain is not None and frame_index not in retain:
+                if on_intermediate is not None:
+                    on_intermediate(frame_index, logits[0, 0].float().cpu().numpy())
                 continue
             results[frame_index] = logits[0, 0].float().cpu().numpy().copy()
         expected = set(range(min(start, end), max(start, end) + 1))

@@ -12,6 +12,7 @@ their inputs and intermediate results, and renders saved predictions.
 | Single DAVIS clip | [davis.yaml](configs/experiments/davis.yaml) | SAM 2.1 Tiny |
 | DAVIS validation split | [davis_all.yaml](configs/experiments/davis_all.yaml) | SAM 2.1 Large |
 | VideoMatte guidance comparison | [videomatte.yaml](configs/experiments/videomatte.yaml) | SAM 2.1 Tiny → SAM2Matting Tiny |
+| [VideoMatte mask imperfections](docs/matting.md#mask-imperfections) | [videomatte_imperfections.yaml](configs/experiments/videomatte_imperfections.yaml) | SAM 2.1 Tiny → SAM2Matting Tiny and binary baseline |
 
 ## Install
 

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import yaml
 from conftest import ScriptedModel
+from PIL import Image
 
 from ego_exo_matting.artifacts import read_json, write_json
 from ego_exo_matting.commands import main
@@ -293,6 +294,49 @@ def test_cli_statistics_resume_and_reaggregate(tmp_path, monkeypatch, video):
     assert not list(root.rglob("*.npz"))
     assert not list(root.rglob("*.png"))
     assert read_json(root / "evaluation/summary.json")
+    inspection = [
+        "run",
+        *args,
+        "--take",
+        "sample",
+        "--camera",
+        "a",
+        "--object",
+        "mug/0",
+        "--frames",
+        "0",
+        "4",
+    ]
+    model = ScriptedModel([1] * 4)
+    main(inspection)
+    inspected = root.with_name(root.name + "_inspect")
+    assert status(inspected)["eligible"] == status(inspected)["committed"] == 1
+    assert [(a, b) for a, b, _ in model.calls] == [(0, 1), (4, 1), (1, 0), (1, 4)]
+    masks = inspected / "masks"
+    assert {p.relative_to(masks).as_posix() for p in masks.rglob("*.png")} == {
+        "forward/0.png",
+        "backward/4.png",
+        "backward/3.png",
+        "backward/2.png",
+        "1_forward.png",
+        "1_backward.png",
+        "1_original.png",
+        "1_visibility_aware.png",
+        "1_ground_truth.png",
+    }
+    with Image.open(masks / "1_ground_truth.png") as gt:
+        assert gt.size == (16, 12) and gt.getextrema() == (0, 0)
+    with Image.open(masks / "backward/2.png") as intermediate:
+        assert intermediate.getextrema() == (255, 255)
+    with (inspected / "evaluation/samples.csv").open() as f:
+        assert list(csv.DictReader(f)) == [
+            r for r in rows if r["camera"] == "a" and r["target"] == "1"
+        ]
+    main([*inspection, "--resume"])
+    assert len(model.calls) == 4
+    (masks / "backward/2.png").unlink()
+    with pytest.raises(ValueError, match="inspection masks"):
+        main([*inspection, "--resume"])
     (data / "a.mp4").write_bytes(b"changed")
     with pytest.raises(ValueError, match="Source video changed"):
         main(["run", *args, "--resume"])
@@ -370,6 +414,17 @@ def test_stratified_window_selection_and_counts():
     summary = describe(manifest, experiment.index_sample(sample))["overall"]
     assert summary["eligible_intervals"] == 6
     assert summary["eligible_unsampled"] + summary["excluded_intervals"] + 6 == 16
+    job = sample["windows"][0]
+    inspect = dict(camera="camera", object=job["object"], frames=[job["start"], job["end"]])
+    selected = experiment.select_windows(manifest, sample, inspect)
+    assert selected == {("uid", "camera"): {(job["object"], job["target"])}}
+    assert len(sample["windows"]) == 6
+    with pytest.raises(ValueError, match="No matching window"):
+        experiment.select_windows(manifest, {"windows": sample["windows"][1:]}, inspect)
+    with pytest.raises(ValueError, match="Multiple matching"):
+        experiment.select_windows(
+            manifest, {"windows": [job, dict(job, take_uid="other")]}, inspect
+        )
 
 
 def test_fusion_only_confidence_uses_one_prompt_for_identical_fusion(

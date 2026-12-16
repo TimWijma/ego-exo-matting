@@ -1,13 +1,13 @@
 name: egoexo_propagation
-run_id: egoexo_fair_bike_02_11-compressed
+run_id: egoexo_iiith_cooking_131_2
 type: egoexo
 settings:
   dataset: {include: ../datasets/egoexo.yaml}
   selection:
     strategy: explicit
-    takes: [fair_bike_02_11]
-  frames: [90, 210]
+    takes: [iiith_cooking_131_2]
+  frames: [8010, 8070]
   model: {include: ../models/sam2_large.yaml}
   interpolation: {include: ../methods/bidirectional.yaml}
-  artifacts: {logit_storage: compressed}
+  artifacts: {logit_storage: uncompressed}
   seed: 0

@@ -10,6 +10,12 @@ settings:
   window_sampling:
     per_configuration: 1000
     seed: 0
+  # Optional: run only this sampled window and save masks in a separate run.
+  # inspect:
+  #   take: iiith_cooking_131_2
+  #   camera: cam01
+  #   object: "green egg crate_0"
+  #   frames: [8010, 8070]
   fusion_confidence_only: true
   metadata_workers: 4
   model:

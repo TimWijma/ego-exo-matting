@@ -137,3 +137,96 @@ def test_video_export_rejects_disagreeing_shared_anchors(saved_video, tmp_path):
     Image.fromarray(np.zeros((24, 32), np.uint8)).save(path)
     with pytest.raises(ValueError, match="inconsistent"):
         render(saved_video, output_dir=tmp_path / "wrong")
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="Video export requires ffmpeg.")
+def test_heldout_inspection_render(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from ego_exo_matting.artifacts import directory_hashes, read_json
+    from ego_exo_matting.commands import main
+    from ego_exo_matting.visualization import render_choices
+
+    av = pytest.importorskip("av")
+    root = tmp_path
+    settings = {"dataset": {"root": str(root)}}
+    spec = {"type": "egoexo_heldout", "settings": settings}
+    write_json(root / "config.json", spec)
+    write_json(root / "run.json", {"config_sha256": sha256(root / "config.json")})
+    with pytest.raises(ValueError, match="inspection mode"):
+        render(root)
+    settings["inspect"] = dict(camera="cam01", object="crate", frames=[2, 6])
+    write_json(root / "config.json", spec)
+    write_json(root / "run.json", {"config_sha256": sha256(root / "config.json")})
+    take = dict(take_uid="uid", take_name="kitchen", videos={"cam01": "cam.mkv"})
+    write_json(root / "selection.json", {"takes": [take]})
+    write_json(root / "selection_sha256.json", {"selection": sha256(root / "selection.json")})
+    video = root / "cam.mkv"
+    with av.open(str(video), mode="w") as out:
+        stream = out.add_stream("ffv1", rate=10)
+        stream.width, stream.height = 32, 24
+        for i in range(7):
+            frame = av.VideoFrame.from_ndarray(np.full((24, 32, 3), 20 * i, np.uint8), "rgb24")
+            for packet in stream.encode(frame):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+    job = dict(
+        take_uid="uid",
+        take_name="kitchen",
+        camera="cam01",
+        object="crate",
+        start=2,
+        target=3,
+        end=6,
+        start_seconds=0.2,
+        target_seconds=0.3,
+        end_seconds=0.6,
+    )
+    with closing(sqlite3.connect(root / "windows.sqlite")) as db, db:
+        db.execute("CREATE TABLE results(uid, camera, rows)")
+        db.execute("CREATE TABLE videos(uid, camera, digest)")
+        db.execute("INSERT INTO results VALUES ('uid','cam01',?)", (json.dumps([job]),))
+        db.execute("INSERT INTO videos VALUES ('uid','cam01',?)", (sha256(video),))
+    masks = root / "masks"
+    for path in (
+        "forward/2",
+        "3_original",
+        "3_visibility_aware",
+        "backward/4",
+        "backward/5",
+        "backward/6",
+    ):
+        file = masks / f"{path}.png"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("L", (32, 24), 255 if path == "3_visibility_aware" else 0).save(file)
+    write_json(root / "mask_hashes.json", directory_hashes(masks))
+    assert render_choices(root, sequence="kitchen/cam01") == {
+        "camera": ["cam01"],
+        "object": ["crate"],
+        "panels": ("rgb", "mask", "overlay"),
+    }
+    assert not render_choices(root, camera="cam02")["panels"]
+    with pytest.raises(ValueError, match="No matching"):
+        render(root, object_id="wrong")
+    main(["render", str(root), "--panels", "rgb", "overlay", "mask"])
+    path = root / "visualizations/original/rgb-overlay-mask.json"
+    frames = read_json(path)["frames"]
+    assert [f["id"] for f in frames] == ["2", "3", "4", "5", "6"]
+    assert [f["method"] for f in frames] == ["forward", "original", *["backward"] * 3]
+    assert [f["id"] for f in frames if f["held_out"]] == ["3"]
+    assert [f["timestamp"] for f in frames] == [0.2, 0.3, 0.4, 0.5, 0.6]
+    video.unlink()
+    (path,) = render(root, panels=["mask"], fusion="visibility_aware")
+    with av.open(str(path)) as clip:
+        assert [f.to_ndarray(format="gray").mean() > 128 for f in clip.decode(video=0)] == [
+            False,
+            True,
+            False,
+            False,
+            False,
+        ]
+    (masks / "forward/2.png").unlink()
+    with pytest.raises(ValueError, match="masks changed"):
+        render(root)

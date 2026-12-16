@@ -97,15 +97,21 @@ def fuse_logits(video, forward, backward, indices):
     return (1 - weight) * forward + weight * backward
 
 
-def selected_logits(session, start, end, mask, indices):
+def selected_logits(session, start, end, mask, indices, *, on_intermediate=None):
     """Retain only requested outputs. Tracking still visits every intervening frame."""
     kwargs = dict(start=start, end=end, mask=mask.copy())
     if hasattr(session, "propagate_selected"):
+        if on_intermediate is not None:
+            kwargs["on_intermediate"] = on_intermediate
         predictions = session.propagate_selected(**kwargs, retain=set(indices))
     else:
         predictions = session.propagate(**kwargs)
         if set(predictions) != set(range(min(start, end), max(start, end) + 1)):
             raise RuntimeError("Incomplete propagation pass.")
+        if on_intermediate is not None:
+            for index, logits in predictions.items():
+                if index not in indices:
+                    on_intermediate(index, logits)
         predictions = {i: predictions[i] for i in indices}
     return _stack_logits(predictions, indices, mask.shape)
 

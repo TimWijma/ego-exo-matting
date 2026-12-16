@@ -1,3 +1,5 @@
 type: egoexo
-root: ${datasets}/egoexo4d_raw
-annotations: ${datasets}/egoexo4d_raw/annotations/relations_train.json
+# root: ${datasets}/egoexo4d_raw
+# annotations: ${datasets}/egoexo4d_raw/annotations/relations_train.json
+root: ${datasets}/egoexo
+annotations: ${datasets}/egoexo/annotations/relations_train.json

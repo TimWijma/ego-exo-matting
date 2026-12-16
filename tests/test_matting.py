@@ -428,3 +428,161 @@ def test_common_matting_cli_restarts_interrupted_arm(alpha_experiment, monkeypat
             ]
         )
         assert len(list(root.glob("visualizations/**/*.mp4"))) == 1
+
+
+def test_mask_study_paired_scores_direct_binary_and_resume(alpha_experiment, monkeypatch):
+    import csv
+
+    pytest.importorskip("torch")
+    monkeypatch.setattr("ego_exo_matting.models.sam2.SAM2Propagator", lambda cfg: SeedPropagator())
+    monkeypatch.setattr("ego_exo_matting.experiment.environment_info", lambda: {})
+    _, study, _ = resolve(ROOT / "configs/experiments/videomatte_imperfections.yaml", "local")
+    _, baseline, _ = resolve(ROOT / "configs/experiments/videomatte.yaml", "local")
+    settings = study["settings"]
+    assert {k: v for k, v in settings.items() if k != "mask_study"} == {
+        **baseline["settings"],
+        "output_dir": settings["output_dir"],
+    }
+    config = parse_config(
+        alpha_experiment.source, {**alpha_experiment.raw, "mask_study": settings["mask_study"]}
+    )
+    prepare(config)
+    manifest = load_prepared(config)
+    for sequence in manifest["sequences"]:
+        run_experiment(load_mask_config(Path(sequence["propagation_config"])))
+
+    class ZeroMatte:
+        def predict(self, video, masks):
+            for index in masks:
+                yield MattePrediction(index, np.zeros(video.shape, np.float32))
+
+    def worker(command, log):
+        run_worker(Path(command[-1]), ZeroMatte())
+
+    monkeypatch.setattr("ego_exo_matting.matting.experiment._subprocess", worker)
+    predict(config)
+    output = config.output_dir / "evaluation"
+    report = evaluate(config, resume=True)
+    with (output / "frame_scores.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 5 * 12
+    assert len(report["sequences"]) == 2 * 12
+    assert len(list((config.output_dir / "predictions").rglob("checkpoint.json"))) == 2 * 11
+    assert len((output / "aggregate_scores.csv").read_text().splitlines()) == 1 + 2 * 12
+    for sequence in manifest["sequences"]:
+        for index in sequence["evaluation_indices"]:
+            arms = {
+                r["arm"]: r
+                for r in rows
+                if r["sequence"] == sequence["name"] and int(r["frame_index"]) == index
+            }
+            assert set(arms) == {*config.prediction_arms, "propagated_binary"}
+            direct, sparse = arms["propagated_binary"], arms["sparse_propagated"]
+            for field in ("mask_iou", "boundary_f"):
+                assert float(arms["dense_gt"][field]) == 1
+                assert direct[field] == sparse[field]
+            reference = config.dataset.load_sequence(sequence["name"]).load_alpha(index)
+            expected = MattingMetrics(config.metrics)(
+                (reference > 0.5).astype(np.float32), reference
+            )
+            for key, value in expected.items():
+                assert float(direct[key]) == pytest.approx(value)
+            assert float(sparse["sad"]) > float(direct["sad"])
+            for name in config.mask_study.arms:
+                if name.startswith("cutout"):
+                    assert float(arms[name]["mask_iou"]) == pytest.approx(
+                        1 - float(arms[name]["removed_fraction"])
+                    )
+                else:
+                    assert float(arms[name]["radius_px"]) >= 0
+    monkeypatch.setattr(MattingMetrics, "__call__", lambda *args: pytest.fail("rescored"))
+    assert evaluate(config, resume=True) == report
+    path = Path(next(iter(manifest["sequences"][0]["frames"][1]["variants"].values()))["path"])
+    path.write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="Changed guidance mask"):
+        evaluate(config, resume=True)
+
+
+def test_shared_image_worker_resumes_only_incomplete_sequences(alpha_experiment):
+    config = alpha_experiment
+    prepare(config)
+    items = []
+    for sequence in load_prepared(config)["sequences"]:
+        masks = {i: sequence["frames"][i]["binary_mask"] for i in sequence["covered_indices"]}
+        items.append(
+            {
+                "name": sequence["name"],
+                "key": sequence["key"],
+                "frames": [
+                    {k: f[k] for k in ("id", "timestamp", "image")} for f in sequence["frames"]
+                ],
+                "masks": {"first": masks, "second": masks},
+            }
+        )
+    request = config.output_dir / "shared.json"
+    target = config.output_dir / "shared"
+    write_json(
+        request,
+        {
+            "sequences": items,
+            "model": config.models[0],
+            "output_dir": str(target),
+            "seed": config.seed,
+            "share_image_features": True,
+        },
+    )
+    calls = []
+
+    class SharedModel:
+        def predict_guidance(self, video, group):
+            calls.append(video.name)
+            assert set(group) == {"first", "second"}
+            for index in group["first"]:
+                for arm in group:
+                    yield arm, MattePrediction(index, np.zeros(video.shape, np.float32))
+                    if len(calls) == 2:
+                        raise RuntimeError("timeout")
+
+    with pytest.raises(RuntimeError, match="timeout"):
+        run_worker(request, SharedModel())
+    assert len(list(target.glob("*/*/checkpoint.json"))) == 2
+    run_worker(request, SharedModel(), resume=True)
+    assert calls == [config.sequences[0], config.sequences[1], config.sequences[1]]
+    assert len(list(target.glob("*/*/checkpoint.json"))) == 4
+
+
+def test_cli_limit_videos_freezes_order_and_isolates_outputs(alpha_experiment, monkeypatch, capsys):
+    from ego_exo_matting.commands import main
+
+    base = alpha_experiment.source.parent
+    settings = dict(alpha_experiment.raw)
+    settings.pop("output_dir")
+    settings["sequence"] = ["motion/clip", "static/clip"]
+    path = base / "config.yaml"
+    write_json(path, {"name": "paired", "type": "matting", "run_id": "test", "settings": settings})
+    env = base / "local.yaml"
+    env.write_text("outputs: out\nscratch: tmp\n")
+    args = [str(path), "--env", str(env)]
+    main(["validate", *args, "--limit-videos", "1"])
+    plan = json.loads(capsys.readouterr().out)
+    assert [s["name"] for s in plan["plan"]] == ["motion/clip"]
+    assert Path(plan["directory"]) == base / "out/paired/test_first_1"
+
+    calls = []
+    monkeypatch.setattr(
+        "ego_exo_matting.runs.execute", lambda root, spec, *a, **kw: calls.append((root, spec))
+    )
+    main(["run", *args, "--limit-videos", "1", "--resume"])
+    root, spec = calls[-1]
+    assert str(root) == spec["settings"]["output_dir"] == plan["directory"]
+    assert spec["settings"]["sequence"] == ["motion/clip"]
+    assert spec["run_id"] == root.name == "test_first_1"
+    main(["run", *args, "--limit-videos", "1", "--run-id", "custom"])
+    assert calls[-1][0].name == "custom"
+    main(["run", *args])
+    assert calls[-1][0].name == "test"
+    assert calls[-1][1]["settings"]["sequence"] == settings["sequence"]
+    for invalid in ("0", "-1", "3", "1.5"):
+        with pytest.raises(SystemExit, match="2"):
+            main(["run", *args, "--limit-videos", invalid])
+    assert len(calls) == 3

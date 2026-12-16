@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .base import MattePrediction
+from .base import MattePrediction, load_binary
 
 
 class SAM2MattingModel:
@@ -60,6 +60,11 @@ class SAM2MattingModel:
         self.predictor = SAM2MattingImagePredictor(model)
 
     def predict(self, video, masks):
+        for _, prediction in self.predict_guidance(video, {"single": masks}):
+            yield prediction
+
+    def predict_guidance(self, video, guidance):
+        """Encode each RGB once, then call the official image head per independent mask."""
         import torch
         import torch.nn.functional as functional
 
@@ -69,32 +74,30 @@ class SAM2MattingModel:
             else nullcontext()
         )
         with torch.inference_mode(), precision_context:
-            for index in sorted(masks):
+            shape = video.shape
+            for index in sorted(next(iter(guidance.values()))):
                 with Image.open(video.frames[index].image_path) as source:
                     rgb = source.convert("RGB")
-                    if (rgb.height, rgb.width) != video.shape:
+                    if (rgb.height, rgb.width) != shape:
                         raise ValueError("RGB resolution changed within the video.")
                     image_tensor = self.predictor.set_image(rgb)
-                with Image.open(masks[index]) as source:
-                    labels = np.asarray(source)
-                if labels.shape != video.shape or not np.isin(labels, [0, 255]).all():
-                    raise ValueError("Mask input must be an original-resolution binary 0/255 PNG.")
-                raw_mask = torch.from_numpy((labels > 0).copy())
-                # Match inference_image_sam2.py exactly: +/-10 logits, bilinear
-                # 256x256 prompt, and the original-resolution raw binary mask.
-                prompt = functional.interpolate(
-                    (raw_mask.float() * 20 - 10)[None, None],
-                    size=(256, 256),
-                    mode="bilinear",
-                    align_corners=False,
-                )
-                _, alpha, _ = self.predictor.predict(
-                    img=image_tensor,
-                    raw_mask=raw_mask,
-                    mask_input=prompt,
-                    multimask_output=False,
-                )
-                yield MattePrediction(index, np.asarray(alpha).reshape(video.shape))
+                for arm, masks in guidance.items():
+                    raw_mask = torch.from_numpy(load_binary(masks[index], shape))
+                    # Match inference_image_sam2.py exactly: +/-10 logits, bilinear
+                    # 256x256 prompt, and the original-resolution raw binary mask.
+                    prompt = functional.interpolate(
+                        (raw_mask.float() * 20 - 10)[None, None],
+                        size=(256, 256),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                    _, alpha, _ = self.predictor.predict(
+                        img=image_tensor,
+                        raw_mask=raw_mask,
+                        mask_input=prompt,
+                        multimask_output=False,
+                    )
+                    yield arm, MattePrediction(index, np.asarray(alpha).reshape(shape))
 
 
 def create_model(options: dict) -> SAM2MattingModel:
